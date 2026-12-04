@@ -520,13 +520,14 @@ func registryGetAntigravityModels() []*ModelInfo {
 // pre-registers executors for loaded credentials, and the auto-refresh loop executes
 // immediately using the auth's proxy without waiting for model registration.
 func TestAntigravityColdStart_RefreshesExpiredTokenUsingAuthProxy(t *testing.T) {
-	var refreshReceivedProxy atomic.Value
-	var refreshCalls atomic.Int32
+	refreshedProxy := make(chan string, 1)
 
 	mockExecutor := &mockAntigravityRefreshExecutor{
 		onRefresh: func(auth *coreauth.Auth) {
-			refreshCalls.Add(1)
-			refreshReceivedProxy.Store(auth.ProxyURL)
+			select {
+			case refreshedProxy <- auth.ProxyURL:
+			default:
+			}
 		},
 	}
 
@@ -587,18 +588,21 @@ func TestAntigravityColdStart_RefreshesExpiredTokenUsingAuthProxy(t *testing.T) 
 
 	// 3. Start auto-refresh and verify executor receives refresh with proxy_url
 	svc.coreManager.StartAutoRefresh(ctx, 10*time.Millisecond)
-	defer svc.coreManager.StopAutoRefresh()
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer stopCancel()
+		if errStop := svc.coreManager.StopAutoRefreshContext(stopCtx); errStop != nil {
+			t.Errorf("stop auth refresh: %v", errStop)
+		}
+	}()
 
-	// Poll until refresh is called (should be immediate since expired)
-	for start := time.Now(); refreshCalls.Load() == 0 && time.Since(start) < 2*time.Second; {
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	if refreshCalls.Load() == 0 {
+	select {
+	case gotProxy := <-refreshedProxy:
+		if gotProxy != "http://127.0.0.1:9876" {
+			t.Fatalf("expected executor to receive proxy http://127.0.0.1:9876, got %q", gotProxy)
+		}
+	case <-time.After(2 * time.Second):
 		t.Fatal("expected auto-refresh loop to invoke executor for expired credential on cold start")
-	}
-	if gotProxy, _ := refreshReceivedProxy.Load().(string); gotProxy != "http://127.0.0.1:9876" {
-		t.Fatalf("expected executor to receive proxy http://127.0.0.1:9876, got %q", gotProxy)
 	}
 }
 

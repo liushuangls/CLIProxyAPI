@@ -304,7 +304,10 @@ func TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait(t *testing.T) {
 	}()
 
 	plugin := &captureAIStudioUsagePlugin{records: make(chan usage.Record, 16)}
-	usage.RegisterPlugin(plugin)
+	usage.RegisterNamedPlugin(t.Name(), plugin)
+	t.Cleanup(func() {
+		usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+	})
 	exec := NewAIStudioExecutor(&config.Config{}, "aistudio", relay)
 	ctx := cliproxyexecutor.WithUpstreamAttemptTracker(context.Background())
 	_, errExecute := exec.Execute(ctx, &cliproxyauth.Auth{ID: authID, Provider: "aistudio"}, cliproxyexecutor.Request{
@@ -321,7 +324,10 @@ func TestAIStudioExecutorExecuteStartsTTFTBeforeRelayWait(t *testing.T) {
 		t.Fatal(errClient)
 	}
 
-	record := waitForAIStudioUsageRecord(t, plugin.records, "gemini-3.1-pro-preview")
+	record := waitForAIStudioUsageRecord(t, plugin.records, "gemini-3.1-pro-preview", authID)
+	if record.Failed {
+		t.Fatal("successful relay request recorded as failed")
+	}
 	if record.TTFT < delay {
 		t.Fatalf("ttft = %v, want >= %v", record.TTFT, delay)
 	}
@@ -341,17 +347,28 @@ func (p *captureAIStudioUsagePlugin) HandleUsage(_ context.Context, record usage
 	}
 }
 
-func waitForAIStudioUsageRecord(t *testing.T, records <-chan usage.Record, model string) usage.Record {
+func TestAIStudioUsageRecordIgnoresOtherCredentialsForSameModel(t *testing.T) {
+	const model = "gemini-3.1-pro-preview"
+	records := make(chan usage.Record, 2)
+	records <- usage.Record{Provider: "aistudio", Model: model, AuthID: "previous", Failed: true}
+	records <- usage.Record{Provider: "aistudio", Model: model, AuthID: "current"}
+	if got := waitForAIStudioUsageRecord(t, records, model, "current"); got.AuthID != "current" {
+		t.Fatalf("matched usage for %q, want current", got.AuthID)
+	}
+}
+
+func waitForAIStudioUsageRecord(t *testing.T, records <-chan usage.Record, model, authID string) usage.Record {
 	t.Helper()
 	timeout := time.After(2 * time.Second)
 	for {
 		select {
 		case record := <-records:
-			if record.Provider == "aistudio" && record.Model == model {
+			// The shared dispatcher may still be delivering records from an earlier test.
+			if record.Provider == "aistudio" && record.Model == model && record.AuthID == authID {
 				return record
 			}
 		case <-timeout:
-			t.Fatalf("timed out waiting for AI Studio usage record")
+			t.Fatalf("timed out waiting for AI Studio usage for %s on %s", model, authID)
 		}
 	}
 }
@@ -998,7 +1015,7 @@ func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, sta
 		cancelWG.Wait()
 		t.Fatal("timed out waiting for relay client goroutine")
 	}
-	return errExecute, waitForAIStudioUsageRecord(t, plugin.records, model)
+	return errExecute, waitForAIStudioUsageRecord(t, plugin.records, model, authID)
 }
 
 func TestAIStudioExecutorExecuteKeepsReceivedUsageWhenRelayFails(t *testing.T) {

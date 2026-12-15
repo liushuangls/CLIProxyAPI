@@ -762,6 +762,49 @@ func TestConfigSynthesizer_OpenAICompat(t *testing.T) {
 	}
 }
 
+func TestConfigSynthesizer_OpenAICompatHistoryAndRouting(t *testing.T) {
+	synth := NewConfigSynthesizer()
+	cfg := &config.Config{OpenAICompatibility: []config.OpenAICompatibility{
+		{Name: "archive", BaseURL: "https://archive.invalid", Disabled: true},
+		{Name: "team", BaseURL: "https://team.invalid", APIKeyEntries: []config.OpenAICompatibilityAPIKey{
+			{APIKey: "first"}, {APIKey: "second"},
+		}},
+		{Name: "local", BaseURL: "http://localhost"},
+	}}
+	ctx := &SynthesisContext{Config: cfg}
+	rows, err := synth.ConfigCredentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("got %d routed credentials, want 3", len(rows))
+	}
+	for i, want := range [][2]int{{1, 0}, {1, 1}, {2, -1}} {
+		row := rows[i]
+		if row.Family != "openai-compatibility" || row.Index != want[0] || row.KeyIndex != want[1] {
+			t.Fatalf("row %d: got %s (%d, %d), want openai-compatibility %v", i, row.Family, row.Index, row.KeyIndex, want)
+		}
+	}
+
+	cfg.OpenAICompatibility[1].Disabled = true
+	active, err := synth.Synthesize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].ID != rows[2].Auth.ID {
+		t.Fatal("disabling the team must leave only the keyless local provider routable")
+	}
+	history := synth.DisabledOpenAICompatibility(cfg)
+	if len(history) != 3 || history[0].Attributes["config_index"] != "0" {
+		t.Fatal("history must include the keyless archive and both team keys")
+	}
+	for i := range 2 {
+		if history[i+1].ID != rows[i].Auth.ID || history[i+1].EnsureIndex() != rows[i].Auth.EnsureIndex() {
+			t.Fatalf("team key %d changed its usage identity when disabled", i)
+		}
+	}
+}
+
 func TestConfigSynthesizer_OpenAICompat_UsesNamespacedProviderKey(t *testing.T) {
 	synth := NewConfigSynthesizer()
 	ctx := &SynthesisContext{
@@ -799,6 +842,31 @@ func TestConfigSynthesizer_OpenAICompat_UsesNamespacedProviderKey(t *testing.T) 
 	}
 	if auth.Attributes["config_index"] != "0" {
 		t.Fatalf("config_index = %q, want 0", auth.Attributes["config_index"])
+	}
+}
+
+func TestVertexStreamFunctionCallArgumentsConfig(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte(`api-keys:
+  vertex:
+    - name: test
+      stream-function-call-arguments: true
+      keys:
+        - api-key: enabled
+        - api-key: disabled
+          stream-function-call-arguments: false
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, Now: time.Now(), IDGenerator: NewStableIDGenerator()})
+	if err != nil || len(auths) != 2 {
+		t.Fatalf("synthesized %d keys, err=%v", len(auths), err)
+	}
+	for _, auth := range auths {
+		want := auth.Attributes["api_key"] == "enabled"
+		if got := auth.Attributes["stream_function_call_arguments"] == "true"; got != want {
+			t.Fatalf("stream_function_call_arguments = %t, want %t", got, want)
+		}
 	}
 }
 

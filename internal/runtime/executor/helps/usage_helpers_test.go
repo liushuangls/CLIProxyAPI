@@ -495,6 +495,87 @@ func TestParseGeminiUsageNormalizesCachedContent(t *testing.T) {
 	}
 }
 
+func TestGeminiCacheReadObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		report usage.CacheReadReport
+		read   int64
+	}{
+		{"early only", []string{`,"cachedContentTokenCount":35000`, ""}, usage.CacheReadCarried, 35000},
+		{"missing throughout", []string{"", ""}, usage.CacheReadMissing, 0},
+		{"latest explicit zero", []string{`,"cachedContentTokenCount":35000`, `,"cached_content_token_count":0`}, usage.CacheReadReported, 0},
+		{"zero then missing", []string{`,"cachedContentTokenCount":0`, ""}, usage.CacheReadCarried, 0},
+		{"last nonmissing", []string{`,"cachedContentTokenCount":33000`, `,"cached_content_token_count":31000`, "", ""}, usage.CacheReadCarried, 31000},
+		{"late value", []string{"", `,"cachedContentTokenCount":10000`}, usage.CacheReadReported, 10000},
+		{"null is absent", []string{`,"cached_content_token_count":"35000"`, `,"cachedContentTokenCount":null`}, usage.CacheReadCarried, 35000},
+	} {
+		for _, wrapped := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/wrapped=%t", tc.name, wrapped), func(t *testing.T) {
+				var b StreamUsageBuffer
+				for i, cache := range tc.frames {
+					frame := fmt.Sprintf(`{"usageMetadata":{"promptTokenCount":40000,"candidatesTokenCount":%d,"thoughtsTokenCount":2,"totalTokenCount":%d%s}}`, i+1, 40003+i, cache)
+					if wrapped {
+						b.ObserveAntigravityStream([]byte(`data: {"response":` + frame + "}"))
+					} else {
+						b.ObserveGeminiStream([]byte("data: " + frame))
+					}
+				}
+				got, ok := b.Detail()
+				wantOutput := int64(len(tc.frames))
+				if !ok || got.CacheReadReport != tc.report || got.CachedTokens != tc.read || got.CacheReadTokens != tc.read || got.TotalTokens != 40002+wantOutput || got.OutputTokens != wantOutput {
+					t.Fatalf("usage mismatch: %+v", got)
+				}
+				if b := got.TokenBreakdown; b.Quality != usage.TokenAccountingQualityComplete || b.Input.CacheReadTokens != tc.read || b.Input.UncachedTokens != 40000-tc.read || b.Output.TotalTokens != wantOutput+2 {
+					t.Fatalf("breakdown mismatch: %+v", b)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiCacheSparseFrames(t *testing.T) {
+	var b StreamUsageBuffer
+	b.ObserveGeminiStream([]byte(`data: {"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":7,"candidatesTokenCount":1,"totalTokenCount":11}}`))
+	b.ObserveGeminiStream([]byte(`data: {"usageMetadata":{"candidatesTokenCount":3,"thoughtsTokenCount":2}}`))
+	got, ok := b.Detail()
+	if !ok || got.CacheReadReport != usage.CacheReadCarried || got.TokenBreakdown.Input.CacheReadTokens != 7 || got.TotalTokens != 15 {
+		t.Fatalf("lost sparse snapshot: %+v", got)
+	}
+	b.ObserveGeminiStream([]byte(`data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}`))
+	got, _ = b.Detail()
+	if got.CacheReadReport != usage.CacheReadMissing || got.CacheReadTokens != 0 || got.TokenBreakdown.Input.TotalTokens != 5 {
+		t.Fatalf("incompatible read applied: %+v", got)
+	}
+}
+
+func TestGeminiEarlyCacheZero(t *testing.T) {
+	var b StreamUsageBuffer
+	b.ObserveGeminiStream([]byte(`data: {"usageMetadata":{"cachedContentTokenCount":0}}`))
+	if _, ok := b.Detail(); ok {
+		t.Fatal("premature usage placeholder")
+	}
+	b.ObserveGeminiStream([]byte(`data: {"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`))
+	if got, ok := b.Detail(); !ok || got.CacheReadReport != usage.CacheReadCarried || got.CacheReadTokens != 0 || got.TokenBreakdown.Input.UncachedTokens != 10 {
+		t.Fatalf("missing earlier explicit zero: %+v", got)
+	}
+}
+
+func TestGeminiCacheOnlyFrame(t *testing.T) {
+	var b StreamUsageBuffer
+	b.ObserveGeminiStream([]byte(`data: {"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":6,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":6}],"candidatesTokenCount":2,"totalTokenCount":12}}`))
+	b.ObserveGeminiStream([]byte(`data: {"usage_metadata":{"cached_content_token_count":0}}`))
+	got, ok := b.Detail()
+	if !ok || got.CacheReadReport != usage.CacheReadReported || got.CacheReadTokens != 0 || got.CachedTextTokens != nil || got.TokenBreakdown.Input.UncachedTokens != 10 || got.TotalTokens != 12 {
+		t.Fatalf("cache-only correction lost other counters: %+v", got)
+	}
+	missing := ParseGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":100}}`))
+	zero := ParseGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0}}`))
+	if missing.CacheReadReport != usage.CacheReadMissing || zero.CacheReadReport != usage.CacheReadReported {
+		t.Fatal("nonstreaming omitted and zero cache counts must be distinct")
+	}
+}
+
 func TestParseGeminiUsageIncludesToolUsePromptTokens(t *testing.T) {
 	detail := ParseGeminiUsage([]byte(`{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":3,"toolUsePromptTokenCount":5,"totalTokenCount":20}}`))
 	if detail.InputTokens != 15 || detail.TotalTokens != 20 {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1475,12 +1476,27 @@ func (b *StreamUsageBuffer) observeGeminiFamilyStream(line []byte, allowResponse
 		return
 	}
 	detail := parseGeminiFamilyUsageDetail(node)
-	if !allowResponseWrapper && !hasNonZeroTokenUsage(detail) {
-		return
+	if !hasNonZeroTokenUsage(detail) {
+		// A cache-only zero can precede the first token snapshot. Retain
+		// its presence without publishing a zero-token placeholder.
+		if detail.CacheReadReport == usage.CacheReadReported {
+			if !b.ok {
+				b.detail.CacheReadReport = usage.CacheReadReported
+				return
+			}
+		} else if !allowResponseWrapper || b.ok {
+			return
+		}
+	}
+	if b.ok || b.detail.CacheReadReport != "" {
+		mergeGeminiCacheRead(&detail, b.detail, node)
 	}
 	if b.ok {
 		update := detail
 		mergeStreamStructuredFields(&detail, b.detail, update)
+		if update.CacheReadReport == usage.CacheReadReported && update.CacheReadTokens != b.detail.CacheReadTokens {
+			detail.CachedTextTokens, detail.CachedImageTokens, detail.CachedAudioTokens = nil, nil, nil
+		}
 		// Explicit zero modality counts are authoritative, not absent fields.
 		for _, pair := range []struct {
 			dst **int64
@@ -3485,6 +3501,55 @@ func parseClaudeCostNode(usageNode ojson.Result) *usage.CostDetails {
 	return out
 }
 
+// Gemini stream counters are snapshots, not deltas. An omitted cache count
+// inherits the last observation in this stream, including an explicit zero.
+func mergeGeminiCacheRead(next *usage.Detail, prior usage.Detail, node ojson.Result) {
+	switch next.CacheReadReport {
+	case usage.CacheReadMissing:
+		if prior.CacheReadReport != usage.CacheReadReported && prior.CacheReadReport != usage.CacheReadCarried {
+			return
+		}
+		if prior.CacheReadTokens < 0 {
+			return
+		}
+		// An incompatible snapshot cannot justify assigning more cached
+		// tokens than the newly reported input.
+		if next.InputTokens > 0 && prior.CacheReadTokens > next.InputTokens {
+			return
+		}
+		next.CacheReadReport = usage.CacheReadCarried
+		next.CacheReadTokens = prior.CacheReadTokens
+		next.CachedTokens = prior.CacheReadTokens
+	case usage.CacheReadReported:
+		if next.InputTokens > 0 {
+			return
+		}
+	default:
+		return
+	}
+
+	// Some trailing frames only update cachedContentTokenCount. Do not
+	// replace the other cumulative counters with implicit zeros.
+	if next.InputTokens == 0 && (!hasNonZeroTokenUsage(*next) || (!node.Get("promptTokenCount").Exists() && !node.Get("prompt_token_count").Exists())) {
+		next.InputTokens = prior.InputTokens
+		if next.OutputTokens == 0 && next.ReasoningTokens == 0 && next.TotalTokens == 0 {
+			next.OutputTokens, next.ReasoningTokens = prior.OutputTokens, prior.ReasoningTokens
+			next.TotalTokens = prior.TotalTokens
+		} else if !node.Get("totalTokenCount").Exists() && !node.Get("total_token_count").Exists() {
+			total, ok := safeUsageTokenSum(next.InputTokens, next.OutputTokens, next.ReasoningTokens)
+			if !ok {
+				next.TokenBreakdown = invalidUsageTokenBreakdown(next.TotalTokens)
+				return
+			}
+			next.TotalTokens = total
+		}
+	}
+	next.TokenBreakdown = usage.NewSeparateReasoningTokenBreakdown(
+		next.InputTokens, next.CacheReadTokens, next.CacheCreationTokens,
+		next.OutputTokens, next.ReasoningTokens, next.TotalTokens,
+	)
+}
+
 func parseGeminiFamilyUsageDetail(node ojson.Result) usage.Detail {
 	if !node.Exists() || !node.IsObject() {
 		return usage.Detail{}
@@ -3503,6 +3568,7 @@ func parseGeminiFamilyUsageDetail(node ojson.Result) usage.Detail {
 		cacheDetails     ojson.Result
 		candDetails      ojson.Result
 	)
+	cacheReport := usage.CacheReadMissing
 	node.ForEach(func(key, val ojson.Result) bool {
 		switch key.String() {
 		case "promptTokenCount", "prompt_token_count":
@@ -3526,8 +3592,11 @@ func parseGeminiFamilyUsageDetail(node ojson.Result) usage.Detail {
 				totalTokens = val.Int()
 			}
 		case "cachedContentTokenCount", "cached_content_token_count":
-			if cachedTokens == 0 {
-				cachedTokens = val.Int()
+			if cacheReport == usage.CacheReadMissing && (val.Type == ojson.Number || val.Type == ojson.String) {
+				if n, err := strconv.ParseInt(val.String(), 10, 64); err == nil {
+					cachedTokens = n
+					cacheReport = usage.CacheReadReported
+				}
 			}
 		case "serviceTier", "service_tier":
 			if serviceTier == "" && val.Type == ojson.String {
@@ -3564,6 +3633,7 @@ func parseGeminiFamilyUsageDetail(node ojson.Result) usage.Detail {
 		TotalTokens:     totalTokens,
 		CachedTokens:    cachedTokens,
 		CacheReadTokens: cachedTokens,
+		CacheReadReport: cacheReport,
 	}
 	if !okInput {
 		detail.TokenBreakdown = invalidUsageTokenBreakdown(detail.TotalTokens)

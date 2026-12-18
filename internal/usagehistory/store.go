@@ -48,6 +48,7 @@ type Tokens struct {
 
 // Event deliberately excludes prompts, responses, API keys, and credential secrets.
 type Event struct {
+	CacheReadReport usage.CacheReadReport        `json:"cache_read_report,omitempty"`
 	CacheDiagnosis  *CacheDiagnosis              `json:"cache_diagnosis,omitempty"`
 	AuthIDHash      string                       `json:"-"`
 	ExecutionID     string                       `json:"execution_id"`
@@ -67,14 +68,15 @@ type Event struct {
 }
 
 type Stats struct {
-	Requests         int64    `json:"requests"`
-	Success          int64    `json:"success"`
-	Failed           int64    `json:"failed"`
-	SuccessRate      *float64 `json:"success_rate"`
-	CacheHitRate     *float64 `json:"cache_hit_rate"`
-	AdditionalEvents int64    `json:"additional_events"`
-	UncertainEvents  int64    `json:"uncertain_events"`
-	Tokens           Tokens   `json:"tokens"`
+	Requests          int64    `json:"requests"`
+	Success           int64    `json:"success"`
+	Failed            int64    `json:"failed"`
+	SuccessRate       *float64 `json:"success_rate"`
+	CacheHitRate      *float64 `json:"cache_hit_rate"`
+	AdditionalEvents  int64    `json:"additional_events"`
+	UncertainEvents   int64    `json:"uncertain_events"`
+	MissingCacheReads int64    `json:"missing_cache_reads,omitempty"`
+	Tokens            Tokens   `json:"tokens"`
 }
 
 type ModelStats struct {
@@ -274,7 +276,8 @@ func (s *Store) appendRecord(ctx context.Context, record usage.Record) error {
 		Provider: record.Provider, Model: record.Model, Alias: record.Alias, ResponseModel: record.ResponseModel,
 		AdditionalUsage: record.AdditionalUsage || (record.HomeSelection != nil && record.HomeSelection.Additional),
 		Failed:          record.Failed, StatusCode: record.Fail.StatusCode, LatencyMS: max(0, record.Latency.Milliseconds()),
-		Quality: b.Quality,
+		Quality:         b.Quality,
+		CacheReadReport: detail.CacheReadReport,
 		Tokens: Tokens{Input: b.Input.TotalTokens, Output: b.Output.TotalTokens,
 			CacheRead: b.Input.CacheReadTokens, CacheWrite: b.Input.CacheWriteTokens,
 			Reasoning: b.Output.ReasoningTokens, Total: b.TotalTokens, Unclassified: b.UnclassifiedTokens},
@@ -521,6 +524,9 @@ func (s *Stats) add(e Event) {
 	}
 	if e.Quality != usage.TokenAccountingQualityComplete {
 		s.UncertainEvents++
+	}
+	if e.CacheReadReport == usage.CacheReadMissing && e.Tokens.Input > 0 {
+		s.MissingCacheReads++
 	}
 	s.Tokens.Input += e.Tokens.Input
 	s.Tokens.Output += e.Tokens.Output

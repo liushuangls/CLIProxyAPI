@@ -107,6 +107,16 @@ type Failure struct {
 	RetryAfter *time.Duration `json:"retry_after_ns,omitempty"`
 }
 
+// CacheReadReport describes the provenance of a Gemini cached input count.
+// Its zero value means the provider or stored record does not track presence.
+type CacheReadReport string
+
+const (
+	CacheReadMissing  CacheReadReport = "missing"
+	CacheReadReported CacheReadReport = "reported"
+	CacheReadCarried  CacheReadReport = "carried"
+)
+
 // Detail holds the token and structured usage breakdown captured from an upstream response.
 type Detail struct {
 	InputTokens         int64
@@ -114,6 +124,7 @@ type Detail struct {
 	ReasoningTokens     int64
 	CachedTokens        int64
 	CacheReadTokens     int64
+	CacheReadReport     CacheReadReport `json:"-"`
 	CacheCreationTokens int64
 	TotalTokens         int64
 	TokenBreakdown      TokenBreakdown

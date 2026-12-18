@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/maphash"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -15,21 +17,28 @@ import (
 // CacheDiagnosis is the only comparison data saved with an event. It describes
 // observable differences, not the provider's private tokenization or cache state.
 type CacheDiagnosis struct {
-	Reason             string     `json:"reason"`
-	Source             string     `json:"source,omitempty"`
-	CommonMessages     int        `json:"common_messages,omitempty"`
-	PreviousFinishedAt *time.Time `json:"previous_finished_at,omitempty"`
-	PreviousAt         *time.Time `json:"previous_at,omitempty"`
-	PreviousRead       int64      `json:"previous_read"`
-	Message            int        `json:"message,omitempty"`
-	PreviousTTLSeconds int64      `json:"previous_ttl_seconds,omitempty"`
+	ThinkingChanged       bool       `json:"thinking_changed,omitempty"`
+	GenerationChanged     bool       `json:"generation_changed,omitempty"`
+	PreviousThinkingLevel string     `json:"previous_thinking_level,omitempty"`
+	ThinkingLevel         string     `json:"thinking_level,omitempty"`
+	PreviousReadMissing   bool       `json:"previous_read_missing,omitempty"`
+	Reason                string     `json:"reason"`
+	Source                string     `json:"source,omitempty"`
+	CommonMessages        int        `json:"common_messages,omitempty"`
+	PreviousFinishedAt    *time.Time `json:"previous_finished_at,omitempty"`
+	PreviousAt            *time.Time `json:"previous_at,omitempty"`
+	PreviousRead          int64      `json:"previous_read"`
+	Message               int        `json:"message,omitempty"`
+	PreviousTTLSeconds    int64      `json:"previous_ttl_seconds,omitempty"`
 }
 
 // Prompt holds process-local fingerprints only. Neither the original text nor
 // these fingerprints are persisted or added to the public usage record.
 type Prompt struct {
-	tools, system, key uint64
-	messages           []uint64
+	tools, system, key   uint64
+	thinking, generation uint64
+	thinkingLevel        string
+	messages             []uint64
 }
 
 type promptContextKey struct{}
@@ -90,6 +99,62 @@ func contentHash(node ojson.Result, system bool) uint64 {
 	return h.Sum64()
 }
 
+// Compare Gemini settings separately from message prefixes. Only a known
+// level name can be displayed. Schema contents and other values stay private.
+func (p *Prompt) captureGeneration(config ojson.Result) {
+	if !config.IsObject() {
+		return
+	}
+	var thinking, generation []string
+	add := func(name string, v ojson.Result, isThinking bool) {
+		value := v.Raw
+		if v.IsObject() || v.IsArray() {
+			// Ignore object key order but preserve array order and schema field names.
+			var nested any
+			if err := json.Unmarshal([]byte(value), &nested); err == nil {
+				if canonical, errMarshal := json.Marshal(nested); errMarshal == nil {
+					value = string(canonical)
+				}
+			}
+		}
+		if name == "thinkinglevel" {
+			value = strings.ToUpper(strings.TrimSpace(v.String()))
+			switch value {
+			case "MINIMAL", "LOW", "MEDIUM", "HIGH":
+				p.thinkingLevel = strings.Clone(value)
+			}
+		}
+		if isThinking {
+			thinking = append(thinking, name+"="+value)
+		} else {
+			generation = append(generation, name+"="+value)
+		}
+	}
+	normalize := func(key string) string {
+		return strings.ToLower(strings.ReplaceAll(key, "_", ""))
+	}
+	config.ForEach(func(key, value ojson.Result) bool {
+		name := normalize(key.Str)
+		if name == "thinkingconfig" && value.IsObject() {
+			value.ForEach(func(k, v ojson.Result) bool {
+				add(normalize(k.Str), v, true)
+				return true
+			})
+		} else {
+			add(name, value, name == "thinkinglevel" || name == "thinkingbudget")
+		}
+		return true
+	})
+	if len(thinking) > 0 {
+		slices.Sort(thinking)
+		p.thinking = fingerprint(thinking...)
+	}
+	if len(generation) > 0 {
+		slices.Sort(generation)
+		p.generation = fingerprint(generation...)
+	}
+}
+
 const maxPromptMessages = 2048
 
 // CapturePrompt reads the final translated payload synchronously. No payload
@@ -101,7 +166,7 @@ func CapturePrompt(payload []byte) *Prompt {
 	}
 	// Read the envelope once. Large messages must not be rescanned for every
 	// absent optional field. A server-side continuation has no complete prefix.
-	var messages, system, tools, cacheKey, cachedContent ojson.Result
+	var messages, system, tools, cacheKey, cachedContent, generation ojson.Result
 	var continuation bool
 	var readEnvelope func(ojson.Result, int)
 	readEnvelope = func(obj ojson.Result, depth int) {
@@ -117,6 +182,8 @@ func CapturePrompt(payload []byte) *Prompt {
 				system = v
 			case "messages", "contents", "input":
 				messages = v
+			case "generationConfig", "generation_config":
+				generation = v
 			case "tools":
 				tools = v
 			case "prompt_cache_key":
@@ -136,6 +203,7 @@ func CapturePrompt(payload []byte) *Prompt {
 		system: contentHash(system, true),
 		key:    fingerprint(cacheKey.Raw, cachedContent.Raw),
 	}
+	prompt.captureGeneration(generation)
 	if messages.IsArray() {
 		messages.ForEach(func(_, message ojson.Result) bool {
 			prompt.messages = append(prompt.messages, contentHash(message, false))
@@ -175,6 +243,7 @@ type previousPrompt struct {
 	prompt         *Prompt
 	at, finished   time.Time
 	read, ttl      int64
+	readMissing    bool
 }
 
 // Only report a TTL when the previous write was attributed to a single bucket.
@@ -300,7 +369,8 @@ func (s *Store) diagnose(ctx context.Context, r usage.Record, e Event, p *Prompt
 		scope:   fingerprint(r.APIKey, r.AccessProvider, r.AuthIndex, r.AuthID, r.Provider, r.Model, r.ResponseModel),
 		session: fingerprint(session), prompt: p, at: e.Timestamp,
 		finished: e.Timestamp.Add(max(r.Latency, 0)), read: e.Tokens.CacheRead,
-		ttl: writeTTL(r.Detail, e.Tokens.CacheWrite),
+		ttl:         writeTTL(r.Detail, e.Tokens.CacheWrite),
+		readMissing: e.CacheReadReport == usage.CacheReadMissing,
 	}
 	var original, parent uint64
 	if ctx != nil {
@@ -319,22 +389,34 @@ func (s *Store) diagnose(ctx context.Context, r usage.Record, e Event, p *Prompt
 		return nil
 	}
 	s.rememberPrompt(current)
-	if current.read > 0 && current.read >= prior.read {
-		return nil
-	}
 	if prior.prompt == nil {
+		if current.read > 0 {
+			return nil
+		}
 		if session == "" {
 			return &CacheDiagnosis{Reason: "no_session"}
 		}
 		return &CacheDiagnosis{Reason: "first"}
 	}
+	thinkingChanged := p.thinking != prior.prompt.thinking
+	generationChanged := p.generation != prior.prompt.generation
+	if current.read > 0 && current.read >= prior.read && !thinkingChanged && !generationChanged {
+		return nil
+	}
 	if current.at.Before(prior.finished) {
 		return &CacheDiagnosis{Reason: "overlap"}
 	}
 	reason, message := p.compare(prior.prompt)
-	return &CacheDiagnosis{
-		Reason: reason, Source: source, Message: message, CommonMessages: p.commonMessages(prior.prompt),
+	diagnosis := &CacheDiagnosis{
+		ThinkingChanged: thinkingChanged, GenerationChanged: generationChanged,
+		PreviousReadMissing: prior.readMissing,
+		Reason:              reason, Source: source, Message: message, CommonMessages: p.commonMessages(prior.prompt),
 		PreviousAt: &prior.at, PreviousFinishedAt: &prior.finished,
 		PreviousRead: prior.read, PreviousTTLSeconds: prior.ttl,
 	}
+	if thinkingChanged && p.thinkingLevel != prior.prompt.thinkingLevel {
+		diagnosis.ThinkingLevel = p.thinkingLevel
+		diagnosis.PreviousThinkingLevel = prior.prompt.thinkingLevel
+	}
+	return diagnosis
 }

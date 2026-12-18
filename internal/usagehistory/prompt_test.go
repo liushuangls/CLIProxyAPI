@@ -300,3 +300,61 @@ func TestCacheDiagnosisBoundedHistory(t *testing.T) {
 		t.Fatalf("unexpected retained history: %+v", d)
 	}
 }
+
+func TestCacheDiagnosisGeminiSettingsAndReporting(t *testing.T) {
+	store, _, path := historyFixture(t, 30)
+	const original = `{"thinkingConfig":{"thinkingLevel":"LOW","includeThoughts":true},"maxOutputTokens":1024,"responseSchema":{"type":"object","description":"hidden-schema"}}`
+	const reordered = `{"response_schema":{"description":"hidden-schema","type":"object"},"max_output_tokens":1024,"thinking_config":{"include_thoughts":true,"thinking_level":"low"}}`
+	step := 0
+	var missing int64
+	send := func(config string, report usage.CacheReadReport, read int64) *CacheDiagnosis {
+		t.Helper()
+		step++
+		at := store.now().Add(-time.Hour).Add(time.Duration(step) * time.Minute)
+		rec := sampleEvent(at.String(), "index", at)
+		rec.Model, rec.Provider, rec.SessionID = "gemini-4-carbon", "vertex", "session"
+		rec.Detail = usage.Detail{CacheReadReport: report, TokenBreakdown: usage.NewSeparateReasoningTokenBreakdown(100, read, 0, 2, 0, 102)}
+		p := CapturePrompt([]byte(`{"request":{"generation_config":` + config + `,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`))
+		store.HandleUsage(WithPrompt(t.Context(), p), rec)
+		result, err := store.Query(t.Context(), queryFixture(store, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report == usage.CacheReadMissing {
+			missing++
+		}
+		if result.Totals.MissingCacheReads != missing || result.Models[0].MissingCacheReads != missing {
+			t.Fatal("missing cache reads not aggregated")
+		}
+		event := result.Events[0]
+		if event.CacheReadReport != report || event.Tokens.CacheRead != read {
+			t.Fatalf("report missing: %+v", event)
+		}
+		return event.CacheDiagnosis
+	}
+	send(original, usage.CacheReadMissing, 0)
+	d := send(reordered, usage.CacheReadReported, 0)
+	if d == nil || d.GenerationChanged || d.ThinkingChanged || !d.PreviousReadMissing || d.Reason != "same" {
+		t.Fatalf("order or key aliases caused a false change: %+v", d)
+	}
+	high := strings.Replace(original, "LOW", "HIGH", 1)
+	d = send(high, usage.CacheReadReported, 0)
+	if d == nil || d.GenerationChanged || !d.ThinkingChanged || d.PreviousThinkingLevel != "LOW" || d.ThinkingLevel != "HIGH" || d.PreviousReadMissing {
+		t.Fatalf("missing level change: %+v", d)
+	}
+	d = send(strings.Replace(high, "1024", "512", 1), usage.CacheReadCarried, 90)
+	if d == nil || !d.GenerationChanged || d.ThinkingChanged {
+		t.Fatalf("missing generation change: %+v", d)
+	}
+	d = send(strings.Replace(original, "LOW", "private-value", 1), usage.CacheReadMissing, 0)
+	if d == nil || !d.GenerationChanged || !d.ThinkingChanged || d.ThinkingLevel != "" || d.PreviousRead != 90 {
+		t.Fatalf("overlapping changes lost: %+v", d)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("hidden-schema")) || bytes.Contains(raw, []byte("private-value")) {
+		t.Fatal("config values persisted")
+	}
+}

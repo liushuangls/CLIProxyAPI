@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -2110,6 +2111,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			execOpts := opts
 			if pickOpts.Metadata != nil {
 				if canonicalID, ok := pickOpts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey]; ok {
+					execCtx = withPickedForkSource(execCtx, pickOpts.Metadata)
 					meta := make(map[string]any, len(execOpts.Metadata)+2)
 					for k, v := range execOpts.Metadata {
 						meta[k] = v
@@ -2469,6 +2471,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			execOpts := opts
 			if pickOpts.Metadata != nil {
 				if canonicalID, ok := pickOpts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey]; ok {
+					execCtx = withPickedForkSource(execCtx, pickOpts.Metadata)
 					meta := make(map[string]any, len(execOpts.Metadata)+2)
 					for k, v := range execOpts.Metadata {
 						meta[k] = v
@@ -3089,6 +3092,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		} else if pickOpts.Metadata != nil {
 			if canonicalID, ok := pickOpts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey]; ok {
+				execCtx = withPickedForkSource(execCtx, pickOpts.Metadata)
 				meta := make(map[string]any, len(execOpts.Metadata)+2)
 				for k, v := range execOpts.Metadata {
 					meta[k] = v
@@ -4729,6 +4733,12 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	}
 	ctx = m.withCodexClientRequest(ctx, false, true, req.Header)
 	return exec.HttpRequest(m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{}), auth, req)
+}
+
+func withPickedForkSource(ctx context.Context, metadata map[string]any) context.Context {
+	source, _ := metadata[lcpForkSourceMetadataKey].(string)
+	session, _ := metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
+	return usagehistory.WithForkSource(ctx, session, source)
 }
 
 func ensureCanonicalSessionMetadata(metadata map[string]any, headers http.Header, payload []byte) map[string]any {

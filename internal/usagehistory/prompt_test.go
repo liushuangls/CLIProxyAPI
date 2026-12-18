@@ -165,3 +165,138 @@ func TestCacheDiagnosisDropAndOverlap(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheDiagnosisForkAndSimilarity(t *testing.T) {
+	store, _, path := historyFixture(t, 30)
+	start := store.now().Add(-time.Hour)
+	type turn struct {
+		session, parent, source, body string
+		wantSource, wantReason        string
+		previous, message             int
+	}
+	turns := []turn{
+		{"root-private", "", "", "abcde", "", "first", -1, 0},
+		{"candidate", "", "", "abcfg", "similar", "message", 0, 4},
+		// The selector's actual binding takes precedence over a synthesized branch point.
+		{"branch", "candidate", "root-private", "abcfh", "parent", "message", 0, 4},
+		// A later turn in this branch wins over both the root and a longer prefix.
+		{"branch", "root-private", "root-private", "abcdx", "session", "message", 2, 4},
+		{"explicit", "candidate", "", "abcde", "parent", "message", 1, 4},
+		// An older turn is a closer match than the latest turn of the same branch.
+		{"other", "", "", "abcfhi", "similar", "same", 2, 0},
+		{"no-parent", "missing", "", "abcde", "similar", "same", 4, 0},
+		{"weak", "", "", "axy", "", "first", -1, 0},
+		{"", "", "", "abcde", "similar", "same", 6, 0},
+		{"", "", "", "xyz", "", "no_session", -1, 0},
+	}
+	for i, tc := range turns {
+		at := start.Add(time.Duration(i) * time.Minute)
+		r := sampleEvent(at.String(), "index", at)
+		r.APIKey = "caller-private"
+		r.AuthID = "auth-private"
+		r.SessionID, r.ParentSessionID = tc.session, tc.parent
+		r.Latency = time.Second
+		r.Detail = usage.Detail{TokenBreakdown: usage.NewSubsetTokenBreakdown(100, 0, 10, 50, 0, 150)}
+		r.Detail.CacheCreation5mTokens = new(int64(10))
+		p := &Prompt{}
+		for _, c := range tc.body {
+			p.messages = append(p.messages, fingerprint(string(c)))
+		}
+		ctx := WithForkSource(t.Context(), tc.session, tc.source)
+		store.HandleUsage(WithPrompt(ctx, p), r)
+		result, err := store.Query(t.Context(), queryFixture(store, "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := result.Events[0].CacheDiagnosis
+		if got == nil || got.Source != tc.wantSource || got.Reason != tc.wantReason || got.Message != tc.message {
+			t.Fatalf("turn %d: got %+v", i, got)
+		}
+		if tc.previous < 0 {
+			continue
+		}
+		want := start.Add(time.Duration(tc.previous) * time.Minute)
+		if got.PreviousAt == nil || !got.PreviousAt.Equal(want) || got.PreviousFinishedAt == nil || !got.PreviousFinishedAt.Equal(want.Add(time.Second)) || got.PreviousTTLSeconds != 300 {
+			t.Fatalf("turn %d: wrong reference or TTL: %+v", i, got)
+		}
+		if tc.message > 0 && got.CommonMessages != tc.message-1 {
+			t.Fatalf("turn %d: got %d matched messages", i, got.CommonMessages)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"root-private", "caller-private", "auth-private"} {
+		if bytes.Contains(raw, []byte(id)) {
+			t.Fatal("private identity persisted")
+		}
+	}
+}
+
+func TestCacheDiagnosisFallbackIsolation(t *testing.T) {
+	store, clock, _ := historyFixture(t, 1)
+	start := store.now().Add(-time.Hour)
+	base := sampleEvent("base", "index", start)
+	base.APIKey, base.SessionID, base.AuthID = "caller", "root", "auth"
+	base.Latency = 2 * time.Second
+	p := CapturePrompt([]byte(`{"contents":[{"parts":[{"text":"one"}]},{"parts":[{"text":"two"}]}]}`))
+	event := Event{Timestamp: start, Quality: usage.TokenAccountingQualityComplete, Tokens: Tokens{Input: 100}}
+	store.diagnose(t.Context(), base, event, p)
+	for _, variant := range []string{"caller", "access", "credential", "index", "provider", "model", "response", "overlap", "future", "anonymous", "expired"} {
+		t.Run(variant, func(t *testing.T) {
+			store.prompts = store.prompts[:1]
+			current, e := base, event
+			current.SessionID, current.ParentSessionID = "child", "root"
+			e.Timestamp = start.Add(time.Minute)
+			switch variant {
+			case "caller":
+				current.APIKey = "other"
+			case "access":
+				current.AccessProvider = "other"
+			case "credential":
+				current.AuthID = "other"
+			case "index":
+				current.AuthIndex = "other"
+			case "provider":
+				current.Provider = "other"
+			case "model":
+				current.Model = "other"
+			case "response":
+				current.ResponseModel = "other"
+			case "overlap":
+				e.Timestamp = start.Add(time.Second)
+			case "future":
+				e.Timestamp = start.Add(-time.Second)
+			case "anonymous":
+				current.APIKey = ""
+				anon := base
+				anon.APIKey = ""
+				store.diagnose(t.Context(), anon, event, p)
+			case "expired":
+				clock.Store(start.Add(25 * time.Hour).UnixNano())
+				e.Timestamp = store.now()
+			}
+			d := store.diagnose(WithForkSource(t.Context(), "child", "root"), current, e, p)
+			if d == nil || d.Reason != "first" || d.PreviousAt != nil {
+				t.Fatalf("unexpected match: %+v", d)
+			}
+		})
+	}
+}
+
+func TestCacheDiagnosisBoundedHistory(t *testing.T) {
+	store, _, _ := historyFixture(t, 30)
+	r := sampleEvent("id", "index", store.now().Add(-time.Hour))
+	r.APIKey = "caller"
+	e := Event{Timestamp: r.RequestedAt, Quality: usage.TokenAccountingQualityComplete, Tokens: Tokens{Input: 100}}
+	for i := range maxRecentPrompts + 1 {
+		r.SessionID = e.Timestamp.String()
+		store.diagnose(t.Context(), r, e, &Prompt{messages: []uint64{uint64(i), 2}})
+		e.Timestamp = e.Timestamp.Add(time.Second)
+	}
+	r.SessionID = "latest"
+	if d := store.diagnose(t.Context(), r, e, &Prompt{messages: []uint64{0, 2}}); len(store.prompts) != maxRecentPrompts || d.Reason != "first" {
+		t.Fatalf("unexpected retained history: %+v", d)
+	}
+}

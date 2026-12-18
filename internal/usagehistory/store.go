@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	bolt "go.etcd.io/bbolt"
@@ -121,7 +120,8 @@ type Result struct {
 // Store owns one bbolt file. A write failure latches an error so readers cannot
 // mistake a partial collection for a healthy, complete history.
 type Store struct {
-	prompts       *cache.BoundedLRU[uint64, *previousPrompt]
+	prompts       []previousPrompt
+	nextPrompt    int
 	db            *bolt.DB
 	retentionDays int
 	startedAt     time.Time
@@ -156,7 +156,6 @@ func openStore(path string, retentionDays int, now func() time.Time) (*Store, er
 		return nil, fmt.Errorf("open usage history: %w", err)
 	}
 	s := &Store{db: db, retentionDays: retentionDays, now: now, stop: make(chan struct{}), done: make(chan struct{})}
-	s.prompts = cache.NewBoundedLRU[uint64, *previousPrompt](512, nil)
 	err = db.Update(func(tx *bolt.Tx) error {
 		root, errRoot := tx.CreateBucketIfNotExists(rootBucket)
 		if errRoot != nil {

@@ -1940,6 +1940,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
+	delete(opts.Metadata, lcpForkSourceMetadataKey)
 
 	isKeepalive := isAntigravityPromptCacheKeepalive(provider, auths, opts)
 	if isKeepalive {
@@ -3396,6 +3397,9 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			}
 			if match.IsFork {
 				if opts.Metadata != nil {
+					// The prefix-derived parent can differ from the session that actually ran.
+					// Keep the latter for diagnostics without changing affinity or lineage.
+					opts.Metadata[lcpForkSourceMetadataKey] = match.BoundSessionID
 					opts.Metadata[cliproxyexecutor.IsForkMetadataKey] = true
 					delete(opts.Metadata, cliproxyexecutor.IsCompactionMetadataKey)
 					opts.Metadata[cliproxyexecutor.NodeKindMetadataKey] = "fork"
@@ -3787,6 +3791,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 
 const (
 	// The release fence is independent of the namespace-specific rollback generations.
+	lcpForkSourceMetadataKey                  = "session_affinity_lcp_fork_source"
 	lcpReleaseGenerationMetadataKey           = "session_affinity_lcp_release_generation"
 	lcpAntigravityMirrorMetadataKey           = "session_affinity_lcp_antigravity_mirror"
 	lcpAntigravityMirrorGenerationMetadataKey = "session_affinity_lcp_antigravity_mirror_generation"

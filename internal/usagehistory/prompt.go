@@ -16,6 +16,9 @@ import (
 // observable differences, not the provider's private tokenization or cache state.
 type CacheDiagnosis struct {
 	Reason             string     `json:"reason"`
+	Source             string     `json:"source,omitempty"`
+	CommonMessages     int        `json:"common_messages,omitempty"`
+	PreviousFinishedAt *time.Time `json:"previous_finished_at,omitempty"`
 	PreviousAt         *time.Time `json:"previous_at,omitempty"`
 	PreviousRead       int64      `json:"previous_read"`
 	Message            int        `json:"message,omitempty"`
@@ -155,10 +158,23 @@ func WithPrompt(ctx context.Context, prompt *Prompt) context.Context {
 	return context.WithValue(ctx, promptContextKey{}, prompt)
 }
 
+type forkContextKey struct{}
+type forkSource struct{ session, original uint64 }
+
+// WithForkSource carries only the matched binding fingerprints. ParentSessionID
+// remains the logical branch point, which need not have issued any request.
+func WithForkSource(ctx context.Context, session, original string) context.Context {
+	if ctx == nil || session == "" || original == "" || session == original {
+		return ctx
+	}
+	return context.WithValue(ctx, forkContextKey{}, forkSource{fingerprint(session), fingerprint(original)})
+}
+
 type previousPrompt struct {
-	prompt       *Prompt
-	at, finished time.Time
-	read, ttl    int64
+	scope, session uint64
+	prompt         *Prompt
+	at, finished   time.Time
+	read, ttl      int64
 }
 
 // Only report a TTL when the previous write was attributed to a single bucket.
@@ -180,6 +196,15 @@ func writeTTL(detail usage.Detail, written int64) int64 {
 	return 0
 }
 
+func (p *Prompt) commonMessages(previous *Prompt) int {
+	for i := range min(len(p.messages), len(previous.messages)) {
+		if p.messages[i] != previous.messages[i] {
+			return i
+		}
+	}
+	return min(len(p.messages), len(previous.messages))
+}
+
 func (p *Prompt) compare(previous *Prompt) (string, int) {
 	switch {
 	case p.key != previous.key:
@@ -189,15 +214,67 @@ func (p *Prompt) compare(previous *Prompt) (string, int) {
 	case p.system != previous.system:
 		return "system", 0
 	}
-	for i, digest := range previous.messages {
-		if i >= len(p.messages) {
-			return "shorter", 0
+	n := p.commonMessages(previous)
+	switch {
+	case n == len(previous.messages):
+		return "same", 0
+	case n == len(p.messages):
+		return "shorter", 0
+	default:
+		return "message", n + 1
+	}
+}
+
+// Keep a bounded history of successful requests, including older turns within
+// a session. A fork may have more in common with an older turn than the latest.
+const maxRecentPrompts = 512
+
+func (s *Store) rememberPrompt(current previousPrompt) {
+	if len(s.prompts) < maxRecentPrompts {
+		s.prompts = append(s.prompts, current)
+		return
+	}
+	s.prompts[s.nextPrompt] = current
+	s.nextPrompt = (s.nextPrompt + 1) % maxRecentPrompts
+}
+
+// Prefer known lineage. Without it, a shared system prompt or one common
+// greeting is insufficient evidence. Break equal prefix lengths by recency.
+func (s *Store) findPrevious(current previousPrompt, hasSession, identified bool, original, parent uint64) (previousPrompt, string) {
+	var best previousPrompt
+	var source string
+	bestRank, bestPrefix := 0, 0
+	cutoff := s.cutoff()
+	for i := range s.prompts {
+		candidate := &s.prompts[i]
+		if candidate.scope != current.scope || candidate.at.Before(cutoff) {
+			continue
 		}
-		if p.messages[i] != digest {
-			return "message", i + 1
+		rank, prefix, kind := 0, 0, ""
+		switch {
+		case hasSession && candidate.session == current.session:
+			rank, kind = 4, "session"
+		case !identified || !candidate.at.Before(current.at) || candidate.finished.After(current.at):
+			continue
+		case original != 0 && candidate.session == original:
+			rank, kind = 3, "parent"
+		case parent != 0 && candidate.session == parent:
+			rank, kind = 2, "parent"
+		default:
+			if bestRank > 1 {
+				continue
+			}
+			prefix = current.prompt.commonMessages(candidate.prompt)
+			if prefix < 2 {
+				continue
+			}
+			rank, kind = 1, "similar"
+		}
+		if rank > bestRank || (rank == bestRank && (prefix > bestPrefix || (prefix == bestPrefix && candidate.at.After(best.at)))) {
+			best, source, bestRank, bestPrefix = *candidate, kind, rank, prefix
 		}
 	}
-	return "same", 0
+	return best, source
 }
 
 // Called only in the serialized write transaction after execution deduplication.
@@ -209,7 +286,8 @@ func (s *Store) diagnose(ctx context.Context, r usage.Record, e Event, p *Prompt
 	if session == "" {
 		session = util.SessionIDFromContext(ctx)
 	}
-	if session == "" || p == nil {
+	identified := strings.TrimSpace(r.APIKey) != ""
+	if p == nil || (session == "" && !identified) {
 		if e.Tokens.CacheRead != 0 {
 			return nil
 		}
@@ -218,25 +296,45 @@ func (s *Store) diagnose(ctx context.Context, r usage.Record, e Event, p *Prompt
 		}
 		return &CacheDiagnosis{Reason: "unavailable"}
 	}
-	scope := fingerprint(r.APIKey, r.AccessProvider, r.AuthIndex, r.AuthID, r.Provider, r.Model, r.ResponseModel, session)
-	last := s.prompts.GetOrAdd(scope, func() *previousPrompt { return &previousPrompt{} })
-	if last.prompt != nil && !e.Timestamp.After(last.at) {
-		if e.Tokens.CacheRead == 0 {
+	current := previousPrompt{
+		scope:   fingerprint(r.APIKey, r.AccessProvider, r.AuthIndex, r.AuthID, r.Provider, r.Model, r.ResponseModel),
+		session: fingerprint(session), prompt: p, at: e.Timestamp,
+		finished: e.Timestamp.Add(max(r.Latency, 0)), read: e.Tokens.CacheRead,
+		ttl: writeTTL(r.Detail, e.Tokens.CacheWrite),
+	}
+	var original, parent uint64
+	if ctx != nil {
+		if fork, ok := ctx.Value(forkContextKey{}).(forkSource); ok && fork.session == current.session {
+			original = fork.original
+		}
+	}
+	if r.ParentSessionID != "" && r.ParentSessionID != session {
+		parent = fingerprint(r.ParentSessionID)
+	}
+	prior, source := s.findPrevious(current, session != "", identified, original, parent)
+	if source == "session" && !current.at.After(prior.at) {
+		if current.read == 0 {
 			return &CacheDiagnosis{Reason: "overlap"}
 		}
 		return nil
 	}
-	prior := *last
-	*last = previousPrompt{prompt: p, at: e.Timestamp, finished: e.Timestamp.Add(r.Latency), read: e.Tokens.CacheRead, ttl: writeTTL(r.Detail, e.Tokens.CacheWrite)}
-	if e.Tokens.CacheRead > 0 && e.Tokens.CacheRead >= prior.read {
+	s.rememberPrompt(current)
+	if current.read > 0 && current.read >= prior.read {
 		return nil
 	}
-	if prior.prompt == nil || prior.at.Before(s.cutoff()) {
+	if prior.prompt == nil {
+		if session == "" {
+			return &CacheDiagnosis{Reason: "no_session"}
+		}
 		return &CacheDiagnosis{Reason: "first"}
 	}
-	if e.Timestamp.Before(prior.finished) {
+	if current.at.Before(prior.finished) {
 		return &CacheDiagnosis{Reason: "overlap"}
 	}
 	reason, message := p.compare(prior.prompt)
-	return &CacheDiagnosis{Reason: reason, Message: message, PreviousAt: &prior.at, PreviousRead: prior.read, PreviousTTLSeconds: prior.ttl}
+	return &CacheDiagnosis{
+		Reason: reason, Source: source, Message: message, CommonMessages: p.commonMessages(prior.prompt),
+		PreviousAt: &prior.at, PreviousFinishedAt: &prior.finished,
+		PreviousRead: prior.read, PreviousTTLSeconds: prior.ttl,
+	}
 }

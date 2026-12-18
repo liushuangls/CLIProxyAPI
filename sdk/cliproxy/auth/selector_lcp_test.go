@@ -1276,6 +1276,9 @@ func TestSessionAffinitySelectorLCPForkDerivesDistinctSessionIDAndParentLineage(
 	if !ok || forkSessionID == "" {
 		t.Fatalf("expected non-empty canonical fork session ID, got %#v", forkOpts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey])
 	}
+	if got := forkOpts.Metadata[lcpForkSourceMetadataKey]; got != rootSessionID {
+		t.Fatalf("expected diagnostic source to reference the original binding, got %v", got)
+	}
 	// Branch identity MUST differ from root
 	if forkSessionID == rootSessionID {
 		t.Fatalf("fork session ID %q should differ from root session ID %q", forkSessionID, rootSessionID)

@@ -262,31 +262,34 @@ func isConfirmedCanceledTerminalCredentialError(provider string, err error) bool
 		isCanceledTerminalGrantError(err)
 }
 
-func shouldRecordCanceledUpstreamError(provider string, err error) bool {
+func shouldRecordCanceledUpstreamError(provider string, err error, stream bool) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if retryAfterFromError(err) != nil {
 		return true
 	}
-	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
+	status := statusCodeFromError(err)
+	// A translated SSE error can prompt cancellation before its terminal chunk
+	// arrives. Preserve the executor's explicit failure without cooling the key.
+	if stream && status == http.StatusBadGateway && errorCodeFromError(err) == ErrorCodeTransientTransport {
+		return true
+	}
+	if status == http.StatusTooManyRequests && isCredentialScopedError(err) {
 		return true
 	}
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
 }
 
-// recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown or
-// terminal credential error (RetryAfter, 403 TOS_VIOLATION, or 401/400
-// invalid_grant) when the request context was canceled while the executor was
-// returning, for example because the downstream connection was closed in
-// response to the same upstream error. Plain client cancellations are not
-// recorded.
+// recordCanceledUpstreamCooldown preserves confirmed upstream outcomes when
+// the downstream cancels in response to the error. Plain client cancellations
+// do not count against the credential.
 func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64) {
 	m.recordCanceledUpstreamCooldownWithStateOnly(ctx, auth, provider, resultModel, routeModel, opts, err, ephemeral, executionSeq, false)
 }
 
 func (m *Manager) recordCanceledUpstreamCooldownWithStateOnly(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64, stateOnly bool) {
-	if m == nil || auth == nil || !shouldRecordCanceledUpstreamError(provider, err) {
+	if m == nil || auth == nil || !shouldRecordCanceledUpstreamError(provider, err, opts.Stream) {
 		return
 	}
 	retryAfter := retryAfterFromError(err)
@@ -325,7 +328,7 @@ func (m *Manager) drainCanceledStreamChunks(
 		return false
 	}
 	tryRecord := func(err error) bool {
-		if err == nil || !shouldRecordCanceledUpstreamError(provider, err) {
+		if err == nil || !shouldRecordCanceledUpstreamError(provider, err, opts.Stream) {
 			return false
 		}
 		recordSeq := executionSeq
@@ -447,7 +450,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					if shouldRecordCanceledUpstreamError(provider, chunk.Err) {
+					if shouldRecordCanceledUpstreamError(provider, chunk.Err, opts.Stream) {
 						if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
 							m.recordCanceledUpstreamCooldown(ctx, currentAuth(), provider, resultModel, routeModel, opts, chunk.Err, ephemeralResult, executionSeq)
 						}
@@ -570,7 +573,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			if ok := emit(chunk); !ok {
 				if !failed {
 					for _, rem := range buffered[i+1:] {
-						if rem.Err != nil && shouldRecordCanceledUpstreamError(provider, rem.Err) {
+						if rem.Err != nil && shouldRecordCanceledUpstreamError(provider, rem.Err, opts.Stream) {
 							if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
 								m.recordCanceledUpstreamCooldown(ctx, currentAuth(), provider, resultModel, routeModel, opts, rem.Err, ephemeralResult, executionSeq)
 							}
@@ -1134,7 +1137,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			fallbackAuth := auth.Clone()
 			resolveAttemptAuth := authResolverFor(activeAuth, fallbackAuth)
 			var recorded atomic.Int32
-			if shouldRecordCanceledUpstreamError(provider, err) {
+			if shouldRecordCanceledUpstreamError(provider, err, execOpts.Stream) {
 				if recorded.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
 					m.recordCanceledUpstreamCooldown(execCtx, resolveAttemptAuth(), provider, resultModel, routeModel, execOpts, err, ephemeralResult, executionSeq)
 				}

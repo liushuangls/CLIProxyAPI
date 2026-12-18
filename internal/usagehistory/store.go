@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	bolt "go.etcd.io/bbolt"
@@ -48,6 +49,7 @@ type Tokens struct {
 
 // Event deliberately excludes prompts, responses, API keys, and credential secrets.
 type Event struct {
+	CacheDiagnosis  *CacheDiagnosis              `json:"cache_diagnosis,omitempty"`
 	AuthIDHash      string                       `json:"-"`
 	ExecutionID     string                       `json:"execution_id"`
 	TraceID         string                       `json:"trace_id"`
@@ -119,6 +121,7 @@ type Result struct {
 // Store owns one bbolt file. A write failure latches an error so readers cannot
 // mistake a partial collection for a healthy, complete history.
 type Store struct {
+	prompts       *cache.BoundedLRU[uint64, *previousPrompt]
 	db            *bolt.DB
 	retentionDays int
 	startedAt     time.Time
@@ -153,6 +156,7 @@ func openStore(path string, retentionDays int, now func() time.Time) (*Store, er
 		return nil, fmt.Errorf("open usage history: %w", err)
 	}
 	s := &Store{db: db, retentionDays: retentionDays, now: now, stop: make(chan struct{}), done: make(chan struct{})}
+	s.prompts = cache.NewBoundedLRU[uint64, *previousPrompt](512, nil)
 	err = db.Update(func(tx *bolt.Tx) error {
 		root, errRoot := tx.CreateBucketIfNotExists(rootBucket)
 		if errRoot != nil {
@@ -220,9 +224,9 @@ func (s *Store) recordError(err error) {
 	}
 }
 
-func (s *Store) HandleUsage(_ context.Context, record usage.Record) {
+func (s *Store) HandleUsage(ctx context.Context, record usage.Record) {
 	// The source request context can already be cancelled when the usage queue drains.
-	if err := s.Append(record); err != nil {
+	if err := s.appendRecord(ctx, record); err != nil {
 		s.recordError(err)
 	}
 }
@@ -242,6 +246,10 @@ func RuntimeIDHash(id string) string {
 
 // Append commits one event; execution IDs make replay idempotent per credential.
 func (s *Store) Append(record usage.Record) error {
+	return s.appendRecord(context.Background(), record)
+}
+
+func (s *Store) appendRecord(ctx context.Context, record usage.Record) error {
 	index := strings.TrimSpace(record.AuthIndex)
 	if index == "" {
 		return nil
@@ -277,10 +285,6 @@ func (s *Store) Append(record usage.Record) error {
 	case usage.FailureStreamTruncatedCode, usage.FailureRequestScopedCode, usage.FailureForceCooldownCode:
 		event.ErrorCode = record.Fail.Code
 	}
-	var encoded bytes.Buffer
-	if err := gob.NewEncoder(&encoded).Encode(event); err != nil {
-		return fmt.Errorf("encode usage event: %w", err)
-	}
 	return s.db.Update(func(tx *bolt.Tx) error {
 		auths := tx.Bucket(rootBucket).Bucket(authsBucket)
 		auth, err := auths.CreateBucketIfNotExists([]byte(index))
@@ -298,6 +302,15 @@ func (s *Store) Append(record usage.Record) error {
 		id := []byte(event.ExecutionID)
 		if ids.Get(id) != nil {
 			return nil
+		}
+		var prompt *Prompt
+		if ctx != nil {
+			prompt, _ = ctx.Value(promptContextKey{}).(*Prompt)
+		}
+		event.CacheDiagnosis = s.diagnose(ctx, record, event, prompt)
+		var encoded bytes.Buffer
+		if err := gob.NewEncoder(&encoded).Encode(event); err != nil {
+			return fmt.Errorf("encode usage event: %w", err)
 		}
 		key := append(timeKey(at), id...)
 		if err = events.Put(key, encoded.Bytes()); err != nil {

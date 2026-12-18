@@ -437,6 +437,23 @@ newest first. Each actual upstream attempt counts separately, including retries.
 Additional-model billing events contribute tokens, not attempts or success rates.
 No prompt, response body, API key, or OAuth token is included.
 
+A successful, fully accounted input with no reported cache read or a decrease in
+cache-read tokens can include an optional `cache_diagnosis` on the event. The
+comparison uses the most recent comparable successful request with the same
+caller, session, credential, provider, requested model and returned model.
+`reason` is one of `first`, `no_session`, `unavailable`, `overlap`, `cache_key`,
+`tools`, `system`, `shorter`, `message`, or `same`. A comparison includes
+`previous_at`, `previous_read`, and optionally `message` (one-based first
+changed message) or `previous_ttl_seconds` (one reported write TTL). The
+compared fields exclude moving cache markers and the Claude billing preamble.
+An appended suffix alone preserves the previous prefix. The diagnosis is
+evidence about the translated request, not a provider-confirmed cause.
+
+Only the diagnosis is persisted. Fingerprints live in memory for up to 512
+scopes, with at most 2,048 messages per request. Restart, eviction, server-side
+continuations, or missing session metadata may prevent comparison. Older
+events remain readable without this field.
+
 The UI reuses returned `from`/`to` when changing pages. This fixes the selected
 time window, not an immutable snapshot: an in-flight request that started in the
 window may appear after it finishes. Totals and the page share one read

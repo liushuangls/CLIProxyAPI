@@ -23,6 +23,7 @@ import (
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -32,6 +33,7 @@ import (
 )
 
 type UsageReporter struct {
+	prompt               *usagehistory.Prompt
 	requestID            string
 	traceID              string
 	selectionID          string
@@ -446,12 +448,18 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	}
 	r.reasoning = thinking.ExtractTranslatedReasoningEffort(payload, format)
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+	if r.requestScopedCfg == nil || !r.requestScopedCfg.UsageHistory.Disabled {
+		r.prompt = usagehistory.CapturePrompt(payload)
+	}
 }
 
 // SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
 func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
 	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+	if r.requestScopedCfg == nil || !r.requestScopedCfg.UsageHistory.Disabled {
+		r.prompt = usagehistory.CapturePrompt(payload)
+	}
 }
 
 // InheritCodexEffort applies and returns only an explicit update, never a baseline.
@@ -758,6 +766,7 @@ func (r *UsageReporter) publishRecord(ctx context.Context, record usage.Record) 
 	record.ResponseHeaders = internallogging.GetResponseHeaders(ctx)
 	if r != nil {
 		ctx = usage.WithCapturedIdentity(ctx, r.apiKey, r.accessProvider, r.isNativeKey)
+		ctx = usagehistory.WithPrompt(ctx, r.prompt)
 	}
 	usage.PublishRecord(ctx, record)
 }

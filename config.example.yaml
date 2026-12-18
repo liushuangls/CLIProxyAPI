@@ -927,6 +927,9 @@ upstream:
 #             - "prompt is too long"
 #           action: "stop"
 #       base-url: "https://www.example.com" # use the custom claude API endpoint
+#       # Omit for automatic selection (x-api-key on Anthropic, Bearer on gateways).
+#       # Explicit selection overrides custom Authorization and x-api-key headers for all keys.
+#       # auth-field: "ANTHROPIC_API_KEY" # x-api-key, or ANTHROPIC_AUTH_TOKEN for Authorization: Bearer
 #       headers:
 #         X-Custom-Header: "custom-value"
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.

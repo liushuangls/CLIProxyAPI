@@ -636,6 +636,10 @@ func (h *Handler) PutClaudeKeys(c *gin.Context) {
 				arr[i].Cloak.Mode = old.Cloak.Mode
 			}
 		}
+		if !config.ValidClaudeAuthField(arr[i].AuthField) {
+			c.JSON(400, gin.H{"error": fmt.Sprintf("claude-api-key[%d]: invalid auth-field", i)})
+			return
+		}
 		normalizeClaudeKey(&arr[i])
 		if rejectInvalidCredentialWeight(c, fmt.Sprintf("claude-api-key[%d].weight", i), arr[i].Weight) {
 			return
@@ -650,6 +654,7 @@ func (h *Handler) PutClaudeKeys(c *gin.Context) {
 }
 func (h *Handler) PatchClaudeKey(c *gin.Context) {
 	type claudeKeyPatch struct {
+		AuthField               *string                          `json:"auth-field"`
 		APIKey                  *string                          `json:"api-key"`
 		Priority                *int                             `json:"priority"`
 		FingerprintProfile      *string                          `json:"fingerprint-profile"`
@@ -707,6 +712,13 @@ func (h *Handler) PatchClaudeKey(c *gin.Context) {
 	}
 	if body.Value.Priority != nil {
 		entry.Priority = *body.Value.Priority
+	}
+	if body.Value.AuthField != nil {
+		if !config.ValidClaudeAuthField(*body.Value.AuthField) {
+			c.JSON(400, gin.H{"error": "invalid Claude auth-field"})
+			return
+		}
+		entry.AuthField = *body.Value.AuthField
 	}
 	if body.Value.FingerprintProfile != nil {
 		if rejectInvalidFingerprintProfile(c, "fingerprint-profile", *body.Value.FingerprintProfile) {

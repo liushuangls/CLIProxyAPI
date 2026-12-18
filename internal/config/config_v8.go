@@ -431,6 +431,9 @@ func IsAllowedV8GroupField(provider, field string) bool {
 	if sharedKeyFields[field] {
 		return true
 	}
+	if provider == "claude" && field == "auth-field" {
+		return true
+	}
 	if provider == "vertex" && field == "stream-function-call-arguments" {
 		return true
 	}
@@ -477,6 +480,13 @@ func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 			out.Content = append(out.Content, item)
 			continue
 		}
+		if provider == "claude" {
+			if field := yamlPath(group, "auth-field"); field != nil {
+				if field.Tag != "!!str" || !ValidClaudeAuthField(field.Value) {
+					return nil, fmt.Errorf("api-keys.claude[%d]: invalid auth-field, expected ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or empty", index)
+				}
+			}
+		}
 		for i := 0; i < len(group.Content); i += 2 {
 			field := group.Content[i].Value
 			if field != "name" && field != "base-url" && field != "keys" && !IsAllowedV8GroupField(provider, field) {
@@ -486,6 +496,9 @@ func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 		for _, key := range keys.Content {
 			if key.Kind != yaml.MappingNode {
 				return nil, fmt.Errorf("api-keys.%s key must be a mapping", provider)
+			}
+			if provider == "claude" && yamlPath(key, "auth-field") != nil {
+				return nil, fmt.Errorf("api-keys.claude[%d]: auth-field belongs to the group", index)
 			}
 			if yamlPath(key, "base-url") != nil {
 				return nil, fmt.Errorf("api-keys.%s: base-url belongs to the group", provider)

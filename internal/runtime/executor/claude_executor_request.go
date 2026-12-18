@@ -1435,6 +1435,39 @@ func copyClaudeCallerFingerprintHeaders(dst, src http.Header, confirmedClaudeCod
 	}
 }
 
+// Automatic mode preserves custom header precedence. An explicit connection
+// setting owns both authentication headers, including non-canonical spellings.
+func applyClaudeCredentialHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string, useAPIKey bool, incoming ...http.Header) error {
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	field := attrs["claude_auth_field"]
+	if field != "" {
+		if !config.ValidClaudeAuthField(field) {
+			return fmt.Errorf("invalid Claude auth-field")
+		}
+		useAPIKey = field == config.ClaudeAPIKey
+		util.ApplyCustomHeadersFromAttrs(r, attrs, incoming...)
+	}
+	for name := range r.Header {
+		if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "x-api-key") {
+			delete(r.Header, name)
+		}
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		if useAPIKey {
+			r.Header.Set("x-api-key", apiKey)
+		} else {
+			r.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	if field == "" {
+		util.ApplyCustomHeadersFromAttrs(r, attrs, incoming...)
+	}
+	return nil
+}
+
 func applyClaudeHeaders(r *http.Request, auth *cliproxyauth.Auth, apiKey string, stream bool, extraBetas []string, body []byte, cfg *config.Config, incomingHeaders http.Header, confirmedClaudeCode bool, sessionIDs ...string) error {
 	return applyClaudeHeadersWithNativeProfile(
 		r,
@@ -1512,8 +1545,7 @@ func applyClaudeHeadersWithDeviceProfile(
 	// Authentication and wire fingerprint are separate authorities. File-backed
 	// delegated providers still use Bearer auth, but only real Claude OAuth and
 	// explicit fingerprint-profile opt-ins receive the CLI wire profile.
-	credentialUsesBearer := claudeCredentialUsesOAuth(auth, apiKey)
-	useAPIKey := !credentialUsesBearer
+	useAPIKey := !claudeCredentialUsesOAuth(auth, apiKey)
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
 	wirePolicy, cloakSettings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
 	if wirePolicy.Uncloak {
@@ -1525,18 +1557,6 @@ func applyClaudeHeadersWithDeviceProfile(
 	preserveCallerFingerprint := !applyCLIFingerprint && !confirmedClaudeCode
 	useOAuthBetas := fp.UseOAuthBetas
 	isAnthropicBase := isAnthropicUpstreamURL(r.URL)
-	if strings.TrimSpace(apiKey) != "" {
-		if isAnthropicBase && useAPIKey {
-			r.Header.Del("Authorization")
-			r.Header.Set("x-api-key", apiKey)
-		} else {
-			r.Header.Del("x-api-key")
-			r.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	} else {
-		r.Header.Del("Authorization")
-		r.Header.Del("x-api-key")
-	}
 	r.Header.Set("Content-Type", "application/json")
 
 	if incomingHeaders == nil {
@@ -1822,11 +1842,9 @@ func applyClaudeHeadersWithDeviceProfile(
 		if sessionID != "" {
 			r.Header.Set("X-Claude-Code-Session-Id", sessionID)
 		}
-		var attrs map[string]string
-		if auth != nil {
-			attrs = auth.Attributes
+		if err := applyClaudeCredentialHeaders(r, auth, apiKey, isAnthropicBase && useAPIKey, incomingHeaders); err != nil {
+			return err
 		}
-		util.ApplyCustomHeadersFromAttrs(r, attrs, incomingHeaders)
 		// Scope the custom-header escape hatch exactly like the CLI path below, which
 		// claws overrides back on api.anthropic.com (an operator Anthropic-Beta reaches
 		// a first-party API that rejects unknown values) and on any streaming request
@@ -2025,11 +2043,9 @@ func applyClaudeHeadersWithDeviceProfile(
 			r.Header.Set("User-Agent", helps.ClaudeUserAgentWithEntrypoint(currentUA, cloakSettings.entrypoint))
 		}
 	}
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
+	if err := applyClaudeCredentialHeaders(r, auth, apiKey, isAnthropicBase && useAPIKey, incomingHeaders); err != nil {
+		return err
 	}
-	util.ApplyCustomHeadersFromAttrs(r, attrs, incomingHeaders)
 	if outboundVersion, okOutboundVersion := helps.ParseClaudeCodeVersion(r.Header.Get("User-Agent")); !okOutboundVersion || outboundVersion < 345 {
 		r.Header.Del("X-Claude-1P-Request-Class")
 	}

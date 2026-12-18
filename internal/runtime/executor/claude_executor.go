@@ -765,25 +765,7 @@ func (e *ClaudeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Au
 	}
 	apiKey, _ := claudeCreds(auth)
 	useAPIKey := auth != nil && (auth.AuthKind() == cliproxyauth.AuthKindAPIKey || (auth.Attributes != nil && strings.TrimSpace(auth.Attributes["api_key"]) != ""))
-	isAnthropicBase := isAnthropicUpstreamURL(req.URL)
-	if strings.TrimSpace(apiKey) != "" {
-		if isAnthropicBase && useAPIKey {
-			req.Header.Del("Authorization")
-			req.Header.Set("x-api-key", apiKey)
-		} else {
-			req.Header.Del("x-api-key")
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	} else {
-		req.Header.Del("Authorization")
-		req.Header.Del("x-api-key")
-	}
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
-	}
-	util.ApplyCustomHeadersFromAttrs(req, attrs)
-	return nil
+	return applyClaudeCredentialHeaders(req, auth, apiKey, useAPIKey && isAnthropicUpstreamURL(req.URL))
 }
 
 // HttpRequest injects Claude credentials into the request and executes it.

@@ -1074,6 +1074,9 @@ type CloakConfig struct {
 // ClaudeKey represents the configuration for a Claude API key,
 // including the API key itself and an optional base URL for the API endpoint.
 type ClaudeKey struct {
+	// AuthField selects the upstream credential header. Empty keeps URL-based selection.
+	AuthField string `yaml:"auth-field,omitempty" json:"auth-field,omitempty"`
+
 	// APIKey is the authentication key for accessing Claude API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 

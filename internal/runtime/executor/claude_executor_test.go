@@ -11348,3 +11348,54 @@ func TestStripTranslatedDefaultMaxTokens_GeminiSnakeCaseAndInvalidValues_Issue81
 		})
 	}
 }
+
+func TestClaudeConnectionAuthField(t *testing.T) {
+	const official = "https://api.anthropic.com"
+	const relay = "https://relay.invalid"
+	for _, tc := range []struct {
+		name, base, field, wantHeader, wantValue string
+	}{
+		{"automatic-official", official, "", "X-Api-Key", "fixture"},
+		{"automatic-relay", relay, "", "Authorization", "Bearer fixture"},
+		{"oauth", official, "", "Authorization", "Bearer fixture"},
+		{"force-bearer", official, config.ClaudeAuthToken, "Authorization", "Bearer fixture"},
+		{"force-key", relay, config.ClaudeAPIKey, "X-Api-Key", "fixture"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := map[string]string{"api_key": "fixture", "header:X-Extra": "kept"}
+			auth := &cliproxyauth.Auth{Provider: "claude", Attributes: attrs}
+			if tc.name == "oauth" {
+				delete(attrs, "api_key")
+				auth.Metadata = map[string]any{"access_token": "fixture"}
+			}
+			if tc.field != "" {
+				attrs["claude_auth_field"] = tc.field
+				attrs["header:AUTHORIZATION"] = "wrong"
+				attrs["header:x-api-KEY"] = "wrong"
+			}
+			for _, path := range []string{"/v1/models", "/v1/messages", "/v1/messages?stream=true", "/v1/messages/count_tokens"} {
+				req := httptest.NewRequest(http.MethodPost, tc.base+path, nil)
+				req.Header["x-api-key"] = []string{"stale"}
+				req.Header["AUTHORIZATION"] = []string{"stale"}
+				var err error
+				if path == "/v1/models" {
+					err = (&ClaudeExecutor{}).PrepareRequest(req, auth)
+				} else {
+					err = applyClaudeHeaders(req, auth, "fixture", req.URL.Query().Has("stream"), nil, nil, &config.Config{}, nil, false)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				count := 0
+				for name, values := range req.Header {
+					if strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "x-api-key") {
+						count += len(values)
+					}
+				}
+				if count != 1 || req.Header.Get(tc.wantHeader) != tc.wantValue || req.Header.Get("X-Extra") != "kept" {
+					t.Errorf("%s: expected only %s and preserved custom headers", path, tc.wantHeader)
+				}
+			}
+		})
+	}
+}

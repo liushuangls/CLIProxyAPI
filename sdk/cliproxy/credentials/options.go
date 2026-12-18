@@ -22,6 +22,9 @@ func ApplyGeminiOptions(entry config.GeminiKey, attrs map[string]string) {
 
 // ApplyClaudeAttributes adds the attributes used by standalone config synthesis.
 func ApplyClaudeAttributes(ck config.ClaudeKey, attrs map[string]string) {
+	if ck.AuthField != "" {
+		attrs["claude_auth_field"] = ck.AuthField
+	}
 	if ck.RebuildMidSystemMessage {
 		attrs["rebuild_mid_system_message"] = "true"
 	}

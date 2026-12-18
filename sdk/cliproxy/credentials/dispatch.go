@@ -40,7 +40,7 @@ func MergeExecutionOptions(base, fields map[string]any) map[string]any {
 	for key, value := range fields {
 		switch key {
 		case "stream-function-call-arguments", "models", "weight", "connection-pool", "request-scoped-errors", "support-prompt-cache-key",
-			"allow-vertex-signatures", "rebuild-mid-system-message", "native-tool-search", "cloak", "fingerprint-profile", "experimental-cch-signing",
+			"allow-vertex-signatures", "rebuild-mid-system-message", "native-tool-search", "cloak", "auth-field", "fingerprint-profile", "experimental-cch-signing",
 			"websockets", "http-to-websockets", "alpha-search", "disable-codex-cloaking", "disable-image-generation", "openapi", "openapi-location", "interactions":
 		default:
 			continue

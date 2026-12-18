@@ -655,6 +655,16 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	return cloak
 }
 
+const (
+	ClaudeAuthToken = "ANTHROPIC_AUTH_TOKEN"
+	ClaudeAPIKey    = "ANTHROPIC_API_KEY"
+)
+
+// ValidClaudeAuthField restricts the selector to supported header modes.
+func ValidClaudeAuthField(field string) bool {
+	return field == "" || field == ClaudeAuthToken || field == ClaudeAPIKey
+}
+
 // SanitizeClaudeKeys normalizes headers for Claude credentials.
 func (cfg *Config) SanitizeClaudeKeys() {
 	if cfg == nil || len(cfg.ClaudeKey) == 0 {

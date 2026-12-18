@@ -1042,3 +1042,16 @@ func TestV8RoutingSessionAffinityRebindOnModelsRoundTrip(t *testing.T) {
 		t.Fatalf("SessionAffinityRebindOnModels = %#v, want %#v", cfg.Routing.SessionAffinityRebindOnModels, want)
 	}
 }
+
+func TestClaudeAuthFieldGroupValidation(t *testing.T) {
+	for _, group := range []string{
+		"{auth-field: typo, keys: []}",
+		"{auth-field: {}, keys: [{api-key: example}]}",
+		"{keys: [{api-key: example, auth-field: ANTHROPIC_API_KEY}]}",
+	} {
+		data := []byte("api-keys:\n  claude:\n    - " + group + "\n")
+		if _, err := ParseConfigBytes(data); err == nil || !strings.Contains(err.Error(), "auth-field") {
+			t.Errorf("expected auth-field validation error for %s, got %v", group, err)
+		}
+	}
+}

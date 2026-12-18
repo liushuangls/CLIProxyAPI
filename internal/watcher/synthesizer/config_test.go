@@ -1566,3 +1566,30 @@ func TestConfigSynthesizer_EmptyConnectionPoolBlockOptsIn(t *testing.T) {
 		t.Fatalf("keyless OpenAI-compatible entry lost its group connection-pool block: %+v", keylessAuths)
 	}
 }
+
+func TestClaudeAuthFieldKeepsCredentialIdentity(t *testing.T) {
+	const prefix = "api-keys:\n  claude:\n    - name: gateway\n      keys: [{api-key: first}, {api-key: second}]\n"
+	var ids [2]string
+	for _, field := range []string{"", config.ClaudeAPIKey, config.ClaudeAuthToken} {
+		data := prefix
+		if field != "" {
+			data += "      auth-field: " + field + "\n"
+		}
+		cfg, err := config.ParseConfigBytes([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, Now: time.Now(), IDGenerator: NewStableIDGenerator()})
+		if err != nil || len(auths) != len(ids) {
+			t.Fatalf("got %d auths, error %v", len(auths), err)
+		}
+		for i, auth := range auths {
+			if field == "" {
+				ids[i] = auth.ID
+			}
+			if auth.ID != ids[i] || auth.Attributes["claude_auth_field"] != field {
+				t.Fatalf("key %d: changed identity or missing auth-field %q", i, field)
+			}
+		}
+	}
+}

@@ -107,6 +107,11 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.ValidateCredentialWeights(); errValidate != nil {
 		return nil, errValidate
 	}
+	for i, key := range cfg.ClaudeKey {
+		if !ValidClaudeAuthField(key.AuthField) {
+			return nil, fmt.Errorf("Claude key %d: invalid auth-field", i)
+		}
+	}
 	if errValidate := cfg.Codex.LiveMediaRelay.Validate(); errValidate != nil {
 		return nil, errValidate
 	}

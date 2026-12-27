@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,6 +61,10 @@ func fingerprint(parts ...string) uint64 {
 // Ignore moving cache markers and the per-request Claude billing preamble.
 // Only descend through protocol envelopes, never into arbitrary tool arguments.
 func contentHash(node ojson.Result, system bool) uint64 {
+	return contentHashWithID(node, system, "")
+}
+
+func contentHashWithID(node ojson.Result, system bool, finalID string) uint64 {
 	var h maphash.Hash
 	h.SetSeed(promptSeed)
 	var write func(ojson.Result, int)
@@ -81,7 +86,9 @@ func contentHash(node ojson.Result, system bool) uint64 {
 					return true
 				}
 				h.WriteString(k.Raw)
-				if k.Str == "content" || k.Str == "parts" {
+				if depth == 3 && k.Str == "id" && finalID != "" {
+					h.WriteString(finalID)
+				} else if k.Str == "content" || k.Str == "parts" {
 					write(field, depth-1)
 				} else {
 					h.WriteString(field.Raw)
@@ -195,21 +202,55 @@ func CapturePrompt(payload []byte) *Prompt {
 		})
 	}
 	readEnvelope(root, 0)
-	if continuation || (!messages.IsArray() && messages.Type != ojson.String) {
+	if continuation {
 		return nil
 	}
-	prompt := &Prompt{
+	prompt := capturePrefix(system, tools, cacheKey, cachedContent)
+	prompt.captureGeneration(generation)
+	return prompt.captureMessages(messages)
+}
+
+func capturePrefix(system, tools, cacheKey, cachedContent ojson.Result) *Prompt {
+	return &Prompt{
 		tools:  contentHash(tools, false),
 		system: contentHash(system, true),
 		key:    fingerprint(cacheKey.Raw, cachedContent.Raw),
 	}
-	prompt.captureGeneration(generation)
+}
+
+// CaptureCodexPromptDoc snapshots finalized Responses inputs without serializing
+// the request. Callers invalidate items after payload rules. No JSON views escape.
+func CaptureCodexPromptDoc(doc *ojson.Doc, items []ojson.Result) *Prompt {
+	if doc == nil || doc.Len() == 0 || doc.Get("previous_response_id").String() != "" {
+		return nil
+	}
+	p := capturePrefix(doc.Get("instructions"), doc.Get("tools"), doc.Get("prompt_cache_key"), ojson.Result{})
+	if items == nil {
+		return p.captureMessages(doc.Get("input"))
+	}
+	if len(items) == 0 || len(items) > maxPromptMessages {
+		return nil
+	}
+	p.messages = make([]uint64, len(items))
+	for i, item := range items {
+		// Looking up a rewritten message would copy its inline images. Only
+		// the ID can differ between a sanitized item view and the document.
+		var finalID string
+		if item.Get("id").Type == ojson.String {
+			finalID = doc.Get("input." + strconv.Itoa(i) + ".id").Raw
+		}
+		p.messages[i] = contentHashWithID(item, false, finalID)
+	}
+	return p
+}
+
+func (prompt *Prompt) captureMessages(messages ojson.Result) *Prompt {
 	if messages.IsArray() {
 		messages.ForEach(func(_, message ojson.Result) bool {
 			prompt.messages = append(prompt.messages, contentHash(message, false))
 			return len(prompt.messages) <= maxPromptMessages
 		})
-	} else {
+	} else if messages.Type == ojson.String {
 		prompt.messages = []uint64{contentHash(messages, false)}
 	}
 	if len(prompt.messages) == 0 || len(prompt.messages) > maxPromptMessages {

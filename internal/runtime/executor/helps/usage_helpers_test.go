@@ -734,6 +734,38 @@ func TestUsageReporterBuildRecordIncludesLatency(t *testing.T) {
 	}
 }
 
+func TestUsageReporterUpstreamIsAttemptScoped(t *testing.T) {
+	ctx := t.Context()
+	first := NewUsageReporter(ctx, "compat", "model", nil)
+	second := NewUsageReporter(ctx, "compat", "model", nil)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("transport failure")
+	})}
+	request := func(tracked *http.Client, target string) {
+		t.Helper()
+		req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, target, nil)
+		if errRequest != nil {
+			t.Fatal(errRequest)
+		}
+		if _, errDo := tracked.Do(req); errDo == nil {
+			t.Fatal("expected failed round trip")
+		}
+	}
+	request(first.TrackHTTPClient(client), "https://first.example/v1/chat/completions?key=private")
+	before := first.buildRecord(usage.Detail{}, true)
+	if got := second.buildRecord(usage.Detail{}, true); got.UpstreamTarget != (usage.UpstreamTarget{}) {
+		t.Errorf("local failure inherited a different attempt: %+v", got.UpstreamTarget)
+	}
+	request(second.TrackHTTPClient(client), "https://second.example/v1/messages")
+	request(first.TrackHTTPClientRoundTripOnly(client), "https://retry.example/v1/responses")
+	after := first.buildRecordForModel("image", usage.Detail{}, true, usage.Failure{})
+	if before.UpstreamOrigin != "https://first.example" || before.UpstreamEndpoint != "POST /v1/chat/completions" ||
+		after.UpstreamOrigin != "https://retry.example" || after.UpstreamEndpoint != "POST /v1/responses" ||
+		second.buildRecord(usage.Detail{}, true).UpstreamOrigin != "https://second.example" {
+		t.Errorf("incorrect attempt snapshots: before=%+v after=%+v second=%+v", before.UpstreamTarget, after.UpstreamTarget, second.Upstream.Snapshot())
+	}
+}
+
 func TestUsageReporterTrackHTTPClientStartsTTFTBeforeRoundTrip(t *testing.T) {
 	delay := 40 * time.Millisecond
 	ctx := cliproxyexecutor.WithUpstreamAttemptTracker(context.Background())
@@ -2786,4 +2818,21 @@ func TestFilterSSEUsageMetadataStaleTimerDoesNotDeleteNewerTraceEntry(t *testing
 			}
 		})
 	})
+}
+
+func TestUsageReporterCodexDocMetadata(t *testing.T) {
+	doc := ojson.NewDoc([]byte(`{"service_tier":"priority","reasoning":{"effort":"xhigh"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"hello"}]}`))
+	for _, disabled := range []bool{false, true} {
+		r := NewUsageReporter(t.Context(), "codex", "gpt-6-astra", nil)
+		r.requestScopedCfg = &config.Config{}
+		r.requestScopedCfg.UsageHistory.Disabled = disabled
+		r.SetTranslatedCodexRequestMetadataDoc(doc, doc.Get("input").Array(), "codex")
+		if (r.prompt == nil) != disabled {
+			t.Fatalf("history disabled=%t, missing prompt=%t", disabled, r.prompt == nil)
+		}
+		record := r.buildRecord(usage.Detail{TotalTokens: 10}, false)
+		if record.ReasoningEffort != "low" || record.EffectiveServiceTier != "priority" {
+			t.Fatalf("reasoning=%q tier=%q", record.ReasoningEffort, record.EffectiveServiceTier)
+		}
+	}
 }

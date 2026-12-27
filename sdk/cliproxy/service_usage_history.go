@@ -8,7 +8,6 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -29,30 +28,32 @@ func (s *Service) startUsageHistory(cfg *config.Config) error {
 		return fmt.Errorf("start credential usage history: %w", err)
 	}
 	s.usageHistory = store
-	usage.RegisterNamedPlugin("credential-usage-history", store)
+	s.usageMgr().RegisterNamed("credential-usage-history", store)
 	s.serverOptions = append(s.serverOptions, api.WithUsageHistory(store))
 	return nil
 }
 
+// stopUsageHistory follows stopAndDrainUsage. Respect its deadline, but never
+// close the database while the dispatcher can still deliver accepted records.
 func (s *Service) stopUsageHistory(ctx context.Context) error {
-	usage.StopDefault()
-	if s.usageHistory == nil {
+	store := s.usageHistory
+	if store == nil {
 		return nil
 	}
-	store := s.usageHistory
-	if err := usage.DefaultManager().Shutdown(ctx); err != nil {
-		// Keep the file open until queued callbacks finish, even if the caller's
-		// shutdown deadline expires. Never close it underneath pending writes.
+	done := s.usageMgr().Done()
+	select {
+	case <-done:
+		return store.Close()
+	default:
 		go func() {
-			if errDrain := usage.DefaultManager().Shutdown(context.Background()); errDrain != nil {
-				log.WithError(errDrain).Error("failed to drain usage history")
-				return
-			}
+			<-done
 			if errClose := store.Close(); errClose != nil {
 				log.WithError(errClose).Error("close usage history")
 			}
 		}()
-		return fmt.Errorf("drain usage history: %w", err)
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("drain usage history: %w", err)
+		}
+		return fmt.Errorf("usage queue did not drain before the shutdown deadline")
 	}
-	return store.Close()
 }

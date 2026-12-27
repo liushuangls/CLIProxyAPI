@@ -1044,21 +1044,21 @@ func TestHandleAuthUpdates_SameRevisionWaitDoesNotWaitForOtherAuthInBatch(t *tes
 
 	service := &Service{cfg: &config.Config{}, coreManager: manager}
 
-	bStarted := make(chan struct{})
-	bBlock := make(chan struct{})
+	secondStarted := make(chan struct{})
+	releaseSecond := make(chan struct{})
 	var started atomic.Int32
 	modelRegistrationTaskHook = func() {
 		if started.Add(1) == 2 {
-			close(bStarted)
-			<-bBlock
+			close(secondStarted)
+			<-releaseSecond
 		}
 	}
 	t.Cleanup(func() {
 		modelRegistrationTaskHook = nil
 		select {
-		case <-bBlock:
+		case <-releaseSecond:
 		default:
-			close(bBlock)
+			close(releaseSecond)
 		}
 	})
 
@@ -1074,27 +1074,39 @@ func TestHandleAuthUpdates_SameRevisionWaitDoesNotWaitForOtherAuthInBatch(t *tes
 	}()
 
 	select {
-	case <-bStarted:
+	case <-secondStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second auth registration in batch did not start")
 	}
 
-	doneA := make(chan struct{})
-	go func() {
-		service.handleAuthUpdate(context.Background(), updateA)
-		close(doneA)
-	}()
-	select {
-	case <-doneA:
-	case <-time.After(2 * time.Second):
-		t.Fatal("auth A hook wait blocked on unrelated auth B registration")
+	// The workers run concurrently. Either auth may reach the second hook.
+	// Retry both revisions and require the unblocked one to finish independently.
+	done := make(chan string, 2)
+	for _, update := range []watcher.AuthUpdate{updateA, updateB} {
+		go func() {
+			service.handleAuthUpdate(context.Background(), update)
+			done <- update.ID
+		}()
 	}
-
-	close(bBlock)
+	var first string
+	select {
+	case first = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("both auth updates waited on a single blocked registration")
+	}
+	if service.authRegistrationWaitCh(first) != nil {
+		t.Fatal("same-revision update returned before its own registration finished")
+	}
+	close(releaseSecond)
 	select {
 	case <-finishedBatch:
 	case <-time.After(2 * time.Second):
 		t.Fatal("batch auth update did not finish")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second update did not finish after releasing registration")
 	}
 }
 

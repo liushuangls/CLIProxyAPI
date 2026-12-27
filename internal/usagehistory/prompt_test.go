@@ -3,11 +3,13 @@ package usagehistory
 import (
 	"bytes"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -356,5 +358,37 @@ func TestCacheDiagnosisGeminiSettingsAndReporting(t *testing.T) {
 	}
 	if bytes.Contains(raw, []byte("hidden-schema")) || bytes.Contains(raw, []byte("private-value")) {
 		t.Fatal("config values persisted")
+	}
+}
+
+func TestCaptureCodexPromptDocMatchesFinalPayload(t *testing.T) {
+	for _, raw := range []string{
+		`{"instructions":"abc","tools":[{"name":"search"}],"prompt_cache_key":"k","input":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}]}`,
+		`{"input":"hi"}`, `{}`, `{"input":[]}`,
+		`{"input":[{"role":"user","content":"new"}],"previous_response_id":"r"}`,
+		`{"input":[` + strings.Repeat(`{},`, maxPromptMessages) + `{}]}`,
+	} {
+		doc := ojson.NewDoc([]byte(raw))
+		want := CapturePrompt([]byte(raw))
+		if got := CaptureCodexPromptDoc(doc, nil); !reflect.DeepEqual(got, want) {
+			t.Fatalf("final input differs for %.64s", raw)
+		}
+		if input := doc.Get("input"); input.IsArray() {
+			if got := CaptureCodexPromptDoc(doc, input.Array()); !reflect.DeepEqual(got, want) {
+				t.Fatalf("parsed input differs for %.64s", raw)
+			}
+		}
+	}
+	doc := ojson.NewDoc([]byte(`{"input":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}]}`))
+	before := CaptureCodexPromptDoc(doc, doc.Get("input").Array())
+	if err := doc.Set("input.1.content", "edited"); err != nil {
+		t.Fatal(err)
+	}
+	after := CaptureCodexPromptDoc(doc, nil)
+	if reason, n := after.compare(before); reason != "message" || n != 2 {
+		t.Fatalf("changed message: %s %d", reason, n)
+	}
+	if !reflect.DeepEqual(after, CapturePrompt(doc.Bytes())) {
+		t.Fatal("snapshot differs from serialized request")
 	}
 }

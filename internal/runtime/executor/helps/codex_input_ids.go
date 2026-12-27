@@ -3,6 +3,7 @@ package helps
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,6 +51,23 @@ func SanitizeCodexInputItemIDsDoc(doc *ojson.Doc) bool {
 		return false
 	}
 	return SanitizeCodexInputItemIDsDocWithItems(doc, input.Array())
+}
+
+// SanitizeCodexInputForMetadata keeps input positions aligned after removing
+// invalid reasoning items. IDs may be rewritten in doc, so consumers of these
+// lightweight views must read the final ID from doc, not rebuild the array.
+func SanitizeCodexInputForMetadata(doc *ojson.Doc, items []ojson.Result) []ojson.Result {
+	if items == nil {
+		input := doc.Get("input")
+		if !input.IsArray() {
+			return nil
+		}
+		items = input.Array()
+	}
+	if SanitizeCodexInputItemIDsDocWithItems(doc, items) {
+		items = slices.DeleteFunc(items, shouldDropCodexEncryptedReasoningItem)
+	}
+	return items
 }
 
 // SanitizeCodexInputItemIDsDocWithItems performs SanitizeCodexInputItemIDsDoc using

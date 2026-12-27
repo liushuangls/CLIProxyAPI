@@ -5,12 +5,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagehistory"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -388,5 +391,32 @@ func TestCodexExecutorCacheHelper_ClaudeAgentScopeUsesResolvedModelAcrossHTTPAnd
 	}
 	if websocketKey := ojson.GetBytes(websocketBody, "prompt_cache_key").String(); websocketKey != childKey {
 		t.Fatalf("HTTP/WebSocket prompt keys differ: http=%q websocket=%q", childKey, websocketKey)
+	}
+}
+
+func TestCodexPromptMatchesWireAfterIDRewriteAndRemoval(t *testing.T) {
+	for _, id := range []string{"msg_valid", "bad id"} {
+		t.Run(id, func(t *testing.T) {
+			payload := []byte(`{"model":"gpt-5.4","input":[{"type":"reasoning","id":"rs_` + strings.Repeat("x", 80) + `","encrypted_content":"opaque"},{"type":"message","role":"user","id":"` + id + `","content":"hello"}]}`)
+			doc := ojson.NewDoc(payload)
+			req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: payload}
+			request, items, err := (&CodexExecutor{}).prepareCodexHTTPRequestDocWithInputItems(t.Context(), sdktranslator.FormatOpenAIResponse, "https://example.invalid/responses", req, doc, doc.Get("input").Array(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer request.Body.Close()
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finalID := ojson.NewDoc(body).Get("input.0.id").String()
+			if (finalID != id) != (id == "bad id") || len(items) != 1 || finalID != doc.Get("input.0.id").String() {
+				t.Fatalf("id=%q final=%q items=%d", id, finalID, len(items))
+			}
+			got := usagehistory.CaptureCodexPromptDoc(doc, items)
+			if got == nil || !reflect.DeepEqual(got, usagehistory.CapturePrompt(body)) {
+				t.Fatal("diagnosis does not match the final wire input")
+			}
+		})
 	}
 }

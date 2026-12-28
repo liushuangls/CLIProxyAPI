@@ -303,6 +303,17 @@ routing:
 
 # Shared request/response behavior.
 requests:
+  # Local model request concurrency. Zero means unlimited. Streams count until
+  # completion or cancellation. Excess requests return HTTP 429 immediately.
+  # Home manages its own limits. File overrides use the exact filename.
+  # concurrency:
+  #   global: 0
+  #   per-file: 0
+  #   per-provider: 0
+  #   files:
+  #     example.json: 2
+  # An api-keys.<family>[] group can set concurrency: 2 for all its keys
+  # together. Overrides replace that default. The global limit still applies.
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/
   # Per-entry proxy-url also supports "direct" or "none" to bypass both the global proxy-url and environment proxies explicitly.
   proxy-url: ""

@@ -1091,6 +1091,9 @@ type CloakConfig struct {
 // ClaudeKey represents the configuration for a Claude API key,
 // including the API key itself and an optional base URL for the API endpoint.
 type ClaudeKey struct {
+	// ConcurrencyGroup retains the v8 connection identity through key normalization.
+	ConcurrencyGroup string `yaml:"-" json:"-"`
+
 	// AuthField selects the upstream credential header. Empty keeps URL-based selection.
 	AuthField string `yaml:"auth-field,omitempty" json:"auth-field,omitempty"`
 
@@ -1222,6 +1225,9 @@ func (m ClaudeModel) GetThinking() *registry.ThinkingSupport { return m.Thinking
 // CodexKey represents the configuration for a Codex API key,
 // including the API key itself and an optional base URL for the API endpoint.
 type CodexKey struct {
+	// ConcurrencyGroup retains the v8 connection identity through key normalization.
+	ConcurrencyGroup string `yaml:"-" json:"-"`
+
 	// APIKey is the authentication key for accessing Codex API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
@@ -1356,6 +1362,9 @@ type MetaModel = CodexModel
 // GeminiKey represents the configuration for a Gemini API key,
 // including optional overrides for upstream base URL, proxy routing, and headers.
 type GeminiKey struct {
+	// ConcurrencyGroup retains the v8 connection identity through key normalization.
+	ConcurrencyGroup string `yaml:"-" json:"-"`
+
 	// APIKey is the authentication key for accessing Gemini API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
@@ -1457,6 +1466,9 @@ func (m GeminiModel) GetThinking() *registry.ThinkingSupport { return m.Thinking
 // OpenAICompatibility represents the configuration for OpenAI API compatibility
 // with external providers, allowing model aliases to be routed through OpenAI API format.
 type OpenAICompatibility struct {
+	// ConcurrencyGroup retains the v8 connection identity through key normalization.
+	ConcurrencyGroup string `yaml:"-" json:"-"`
+
 	// Name is the identifier for this OpenAI compatibility configuration.
 	Name string `yaml:"name" json:"name"`
 

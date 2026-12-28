@@ -130,6 +130,7 @@ func buildV8Paths() []configPath {
 		{"disable-cooling", "routing.cooldown.disable-cooling"}, {"save-cooldown-status", "routing.cooldown.save-cooldown-status"},
 		{"transient-error-cooldown-seconds", "routing.cooldown.transient-error-cooldown-seconds"},
 		{"cooldown-status-code", "routing.cooldown.status-code"},
+		{"request-concurrency", "requests.concurrency"},
 		{"proxy-url", "requests.proxy-url"}, {"tls-handshake-timeout-seconds", "requests.tls-handshake-timeout-seconds"}, {"passthrough-headers", "requests.passthrough-headers"},
 		{"nonstream-keepalive-interval", "requests.nonstream-keepalive-interval"}, {"streaming", "requests.streaming"}, {"payload", "requests.payload"},
 		{"response-compression", "server.response-compression"},
@@ -323,6 +324,9 @@ func (cfg *Config) UnmarshalYAML(node *yaml.Node) error {
 	cfg.SyncServerResponseCompression()
 	cfg.OAuthOnlyFields = nil
 	source := expandConfigAliases(node)
+	if err := cfg.bindRequestConcurrency(source); err != nil {
+		return err
+	}
 	for _, path := range v8Paths {
 		if strings.HasPrefix(path.current, "oauth.providers.") && yamlPath(source, path.current) != nil {
 			if cfg.OAuthOnlyFields == nil {
@@ -461,6 +465,11 @@ func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 		if err := validateWeightSequenceNode(keys, "api-keys."+provider+".keys"); err != nil {
 			return nil, err
 		}
+		for _, key := range keys.Content {
+			if yamlPath(key, "concurrency") != nil {
+				return nil, fmt.Errorf("api-keys.%s[%d]: concurrency belongs to the group", provider, index)
+			}
+		}
 		if provider == "openai-compatibility" {
 			if yamlPath(group, "disable-image-generation") != nil {
 				return nil, fmt.Errorf("api-keys.%s: unsupported group field disable-image-generation", provider)
@@ -490,7 +499,7 @@ func ExpandV8Groups(groups *yaml.Node, provider string) (*yaml.Node, error) {
 		}
 		for i := 0; i < len(group.Content); i += 2 {
 			field := group.Content[i].Value
-			if field != "name" && field != "base-url" && field != "keys" && !IsAllowedV8GroupField(provider, field) {
+			if field != "name" && field != "base-url" && field != "keys" && field != "concurrency" && !IsAllowedV8GroupField(provider, field) {
 				return nil, fmt.Errorf("api-keys.%s: unsupported group field %s", provider, field)
 			}
 		}

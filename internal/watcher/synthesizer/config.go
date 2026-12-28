@@ -195,6 +195,9 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
+		if group := entry.ConcurrencyGroup; group != "" {
+			a.Attributes["concurrency_group"] = group
+		}
 		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
 	return out
@@ -264,6 +267,9 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []Config
 		ApplyAuthExcludedModelsMeta(a, ck.ExcludedModels, "apikey")
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
+		}
+		if group := ck.ConcurrencyGroup; group != "" {
+			a.Attributes["concurrency_group"] = group
 		}
 		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
@@ -346,6 +352,9 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		ApplyAuthExcludedModelsMeta(a, entry.ExcludedModels, "apikey")
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
+		}
+		if group := entry.ConcurrencyGroup; group != "" {
+			a.Attributes["concurrency_group"] = group
 		}
 		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
@@ -442,6 +451,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext, disabl
 			if len(a.Metadata) == 0 {
 				a.Metadata = nil
 			}
+			if group := compat.ConcurrencyGroup; group != "" {
+				a.Attributes["concurrency_group"] = group
+			}
 			out = append(out, ConfigCredential{Auth: a, Family: "openai-compatibility", Index: i, KeyIndex: j})
 			createdEntries++
 		}
@@ -489,6 +501,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext, disabl
 			}
 			if len(a.Metadata) == 0 {
 				a.Metadata = nil
+			}
+			if group := compat.ConcurrencyGroup; group != "" {
+				a.Attributes["concurrency_group"] = group
 			}
 			out = append(out, ConfigCredential{Auth: a, Family: "openai-compatibility", Index: i, KeyIndex: -1})
 		}
@@ -559,6 +574,9 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []Conf
 		ApplyAuthExcludedModelsMeta(a, compat.ExcludedModels, "apikey")
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
+		}
+		if group := compat.ConcurrencyGroup; group != "" {
+			a.Attributes["concurrency_group"] = group
 		}
 		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}

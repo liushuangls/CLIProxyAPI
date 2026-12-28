@@ -19,6 +19,8 @@ type InFlightSnapshot struct {
 // It stays disabled while Home mode is active because the execution registry
 // already tracks Home-dispatched executions for that lifetime.
 type inFlightTracker struct {
+	admitted       int
+	activeByTarget map[requestTarget]int
 	mu             sync.Mutex
 	count          int64
 	oldestStarted  time.Time
@@ -35,6 +37,8 @@ func newInFlightTracker() *inFlightTracker {
 
 // inFlightScope represents one tracked execution until its end is called.
 type inFlightScope struct {
+	target   requestTarget
+	admitted bool
 	tracker  *inFlightTracker
 	provider string
 	done     sync.Once
@@ -70,6 +74,7 @@ func (s *inFlightScope) end() {
 		t := s.tracker
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		s.releaseSlotLocked()
 		startedAt, ok := t.inflightScopes[s]
 		if !ok {
 			return
@@ -169,9 +174,9 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
 		// or cancellation). The output channel closes only after the inner
 		// channel is fully drained so callers keep the original happens-before
 		// between stream end and upstream result bookkeeping.
+		defer close(out)
 		defer scope.end()
 		if result.Chunks == nil {
-			close(out)
 			return
 		}
 		forward := true
@@ -181,7 +186,6 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
 				forward = false
 			case chunk, ok := <-result.Chunks:
 				if !ok {
-					close(out)
 					return
 				}
 				select {
@@ -198,7 +202,6 @@ func wrapInFlightStreamResult(result *cliproxyexecutor.StreamResult, scope *inFl
 		scope.end()
 		for range result.Chunks {
 		}
-		close(out)
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: result.Headers, Chunks: out}
 }

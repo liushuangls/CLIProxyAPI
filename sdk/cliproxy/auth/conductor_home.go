@@ -3356,6 +3356,9 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 		if len(models) == 0 {
 			continue
 		}
+		if errAdmission := m.admitRequest(ctx, c.auth); errAdmission != nil {
+			return cliproxyexecutor.Response{}, false, wrapRequestStopError(errAdmission)
+		}
 		creditsOpts := ensureRequestedModelMetadata(opts, routeModel)
 		clearSchedulerSelectionID(creditsOpts.Metadata)
 		if isCrossAccountFailoverAttempt(creditsOpts.Metadata, attempted, refusedAuths, priorAttempted, c.auth.ID) ||
@@ -3543,6 +3546,9 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(c.auth, routeModel)
 		if len(models) == 0 {
 			continue
+		}
+		if errAdmission := m.admitRequest(ctx, c.auth); errAdmission != nil {
+			return nil, false, wrapRequestStopError(errAdmission)
 		}
 		creditsOpts := ensureRequestedModelMetadata(opts, routeModel)
 		clearSchedulerSelectionID(creditsOpts.Metadata)

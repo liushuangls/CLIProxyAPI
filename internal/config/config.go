@@ -52,6 +52,9 @@ type Config struct {
 	// rewrites, or empty when the config was not loaded from a file.
 	SourceHash string `yaml:"-" json:"-"`
 
+	// RequestConcurrency limits local model executions independently of Home.
+	RequestConcurrency RequestConcurrencyConfig `yaml:"request-concurrency,omitempty" json:"request-concurrency,omitempty"`
+
 	// CredentialConcurrency contains Home-authoritative credential lifecycle settings.
 	CredentialConcurrency CredentialConcurrencyConfig `yaml:"credential-concurrency" json:"credential-concurrency"`
 

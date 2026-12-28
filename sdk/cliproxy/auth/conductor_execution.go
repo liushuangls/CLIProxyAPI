@@ -535,6 +535,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		roundAttempted := make(map[string]struct{})
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		resp, errExec := m.executeMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
+		if errExec != nil {
+			scope.releaseSlot()
+		}
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 			for authID := range roundAttempted {
@@ -713,6 +716,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		roundAttempted := make(map[string]struct{})
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		resp, errExec := m.executeCountMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
+		if errExec != nil {
+			scope.releaseSlot()
+		}
 		for authID := range roundAttempted {
 			attemptedAuths[authID] = struct{}{}
 		}
@@ -849,6 +855,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		continuitySession.setLastStreamContext(normalized, req.Model, opts)
 		continuitySession.setLastStreamProvider("")
 		result, errStream := m.executeStreamMixedOnce(streamCtx, normalized, req, roundOpts, maxRetryCredentials, &homeRetryLimit, attempt, defaultRequestRetry)
+		if errStream != nil {
+			scope.releaseSlot()
+		}
 		if len(roundAttempted) > 0 {
 			continuitySession.priorAttemptSeen = true
 			for authID := range roundAttempted {
@@ -2030,6 +2039,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		if len(models) == 0 {
 			continue
 		}
+		if errAdmission := m.admitRequest(ctx, auth); errAdmission != nil {
+			return cliproxyexecutor.Response{}, wrapRequestStopError(errAdmission)
+		}
 		if isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID) {
 			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
 		}
@@ -2391,6 +2403,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForRequest(execCtx, auth, routeModel, pickOpts.Headers)
 		if len(models) == 0 {
 			continue
+		}
+		if errAdmission := m.admitRequest(ctx, auth); errAdmission != nil {
+			return cliproxyexecutor.Response{}, wrapRequestStopError(errAdmission)
 		}
 		if isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID) {
 			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
@@ -2933,6 +2948,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 			continue
+		}
+		if errAdmission := m.admitRequest(ctx, auth); errAdmission != nil {
+			return nil, wrapRequestStopError(errAdmission)
 		}
 		var crossAccountFailover bool
 		if selection != nil {

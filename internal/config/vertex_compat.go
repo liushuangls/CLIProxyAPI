@@ -13,6 +13,9 @@ import (
 //
 // Example services: zenmux.ai and similar Vertex-compatible providers.
 type VertexCompatKey struct {
+	// ConcurrencyGroup retains the v8 connection identity through key normalization.
+	ConcurrencyGroup string `yaml:"-" json:"-"`
+
 	// APIKey is the authentication key for accessing the Vertex-compatible API.
 	// Maps to the x-goog-api-key header.
 	APIKey string `yaml:"api-key" json:"api-key"`

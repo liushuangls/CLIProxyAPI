@@ -1,6 +1,7 @@
 package management
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -209,6 +210,10 @@ func (h *Handler) TryCredential(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		if limit, ok := errors.AsType[*coreauth.RequestConcurrencyError](err); ok {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": limit.ErrorCode(), "message": limit.Error()})
+			return
+		}
 		// An upstream 401 is not a failed management login; avoid logging the UI out.
 		c.JSON(http.StatusBadGateway, gin.H{"error": "credential_try_failed", "message": coreauth.SanitizeRenewalMessage(err.Error()), "upstream_status": clienterror.HTTPStatusFromErrorOr(err, http.StatusBadGateway)})
 		return

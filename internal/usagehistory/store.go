@@ -48,6 +48,8 @@ type Tokens struct {
 
 // Event deliberately excludes prompts, responses, API keys, and credential secrets.
 type Event struct {
+	PricingDetail   *PricingDetail               `json:"-"`
+	EstimatedCost   *CostEstimate                `json:"estimated_cost,omitempty"`
 	CacheReadReport usage.CacheReadReport        `json:"cache_read_report,omitempty"`
 	CacheDiagnosis  *CacheDiagnosis              `json:"cache_diagnosis,omitempty"`
 	AuthIDHash      string                       `json:"-"`
@@ -68,15 +70,16 @@ type Event struct {
 }
 
 type Stats struct {
-	Requests          int64    `json:"requests"`
-	Success           int64    `json:"success"`
-	Failed            int64    `json:"failed"`
-	SuccessRate       *float64 `json:"success_rate"`
-	CacheHitRate      *float64 `json:"cache_hit_rate"`
-	AdditionalEvents  int64    `json:"additional_events"`
-	UncertainEvents   int64    `json:"uncertain_events"`
-	MissingCacheReads int64    `json:"missing_cache_reads,omitempty"`
-	Tokens            Tokens   `json:"tokens"`
+	EstimatedCost     CostEstimate `json:"estimated_cost"`
+	Requests          int64        `json:"requests"`
+	Success           int64        `json:"success"`
+	Failed            int64        `json:"failed"`
+	SuccessRate       *float64     `json:"success_rate"`
+	CacheHitRate      *float64     `json:"cache_hit_rate"`
+	AdditionalEvents  int64        `json:"additional_events"`
+	UncertainEvents   int64        `json:"uncertain_events"`
+	MissingCacheReads int64        `json:"missing_cache_reads,omitempty"`
+	Tokens            Tokens       `json:"tokens"`
 }
 
 type ModelStats struct {
@@ -104,19 +107,20 @@ type Query struct {
 }
 
 type Result struct {
-	AuthIDs        []string     `json:"auth_ids,omitempty"`
-	AuthIndex      string       `json:"auth_index,omitempty"`
-	AuthIndexes    []string     `json:"auth_indexes,omitempty"`
-	From           time.Time    `json:"from"`
-	To             time.Time    `json:"to"`
-	AvailableSince time.Time    `json:"available_since"`
-	RetentionDays  int          `json:"retention_days"`
-	Totals         Stats        `json:"totals"`
-	Models         []ModelStats `json:"models"`
-	Events         []Event      `json:"events"`
-	Page           int          `json:"page"`
-	PageSize       int          `json:"page_size"`
-	TotalEvents    int          `json:"total_events"`
+	PricingRevision string       `json:"pricing_revision"`
+	AuthIDs         []string     `json:"auth_ids,omitempty"`
+	AuthIndex       string       `json:"auth_index,omitempty"`
+	AuthIndexes     []string     `json:"auth_indexes,omitempty"`
+	From            time.Time    `json:"from"`
+	To              time.Time    `json:"to"`
+	AvailableSince  time.Time    `json:"available_since"`
+	RetentionDays   int          `json:"retention_days"`
+	Totals          Stats        `json:"totals"`
+	Models          []ModelStats `json:"models"`
+	Events          []Event      `json:"events"`
+	Page            int          `json:"page"`
+	PageSize        int          `json:"page_size"`
+	TotalEvents     int          `json:"total_events"`
 }
 
 // Store owns one bbolt file. A write failure latches an error so readers cannot
@@ -271,8 +275,9 @@ func (s *Store) appendRecord(ctx context.Context, record usage.Record) error {
 		return errors.New("usage history event has an invalid token breakdown")
 	}
 	event := Event{
-		AuthIDHash:  RuntimeIDHash(record.AuthID),
-		ExecutionID: record.RequestID, TraceID: record.TraceID, Timestamp: at,
+		PricingDetail: capturePricingDetail(detail),
+		AuthIDHash:    RuntimeIDHash(record.AuthID),
+		ExecutionID:   record.RequestID, TraceID: record.TraceID, Timestamp: at,
 		Provider: record.Provider, Model: record.Model, Alias: record.Alias, ResponseModel: record.ResponseModel,
 		AdditionalUsage: record.AdditionalUsage || (record.HomeSelection != nil && record.HomeSelection.Additional),
 		Failed:          record.Failed, StatusCode: record.Fail.StatusCode, LatencyMS: max(0, record.Latency.Milliseconds()),
@@ -413,7 +418,7 @@ func (s *Store) Query(ctx context.Context, q Query) (Result, error) {
 	if indexes[0] == "" {
 		return Result{}, errors.New("empty credential index")
 	}
-	out := Result{From: q.From.UTC(), To: q.To.UTC(), AvailableSince: available,
+	out := Result{PricingRevision: pricingRevision, From: q.From.UTC(), To: q.To.UTC(), AvailableSince: available,
 		RetentionDays: s.retentionDays, Models: []ModelStats{}, Events: []Event{}, Page: q.Page, PageSize: q.PageSize}
 	if len(indexes) == 1 {
 		out.AuthIndex = indexes[0]
@@ -477,6 +482,7 @@ func (s *Store) Query(ctx context.Context, q Query) (Result, error) {
 				return ErrAmbiguousHistory
 			}
 			if selection == nil || selection.IDs[event.AuthIDHash] || (event.AuthIDHash == "" && selection.Providers[event.Provider]) {
+				event.EstimatedCost = estimateCost(event)
 				if out.TotalEvents >= offset && len(out.Events) < q.PageSize {
 					out.Events = append(out.Events, event)
 				}
@@ -512,6 +518,7 @@ func (s *Store) Query(ctx context.Context, q Query) (Result, error) {
 }
 
 func (s *Stats) add(e Event) {
+	s.EstimatedCost.add(e.EstimatedCost)
 	if e.AdditionalUsage {
 		s.AdditionalEvents++
 	} else {

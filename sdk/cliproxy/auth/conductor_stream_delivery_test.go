@@ -25,15 +25,19 @@ func (h *deliveryReconcileResultHook) OnResult(_ context.Context, result Result)
 func TestWrapStreamResultCanceledWithQueuedFailure(t *testing.T) {
 	terminal := &Error{HTTPStatus: http.StatusBadGateway, Code: ErrorCodeTransientTransport, Message: "upstream produced no output"}
 	for _, tc := range []struct {
-		name string
-		err  error
-		want int
+		name   string
+		err    error
+		paired bool
+		want   int
 	}{
-		{"explicit upstream failure", terminal, 1},
-		{"client cancellation", context.Canceled, 0},
-		{"client deadline", context.DeadlineExceeded, 0},
-		{"unclassified gateway error", &Error{HTTPStatus: http.StatusBadGateway}, 0},
-		{"transport teardown", &Error{Code: ErrorCodeTransientTransport}, 0},
+		{"explicit upstream failure", terminal, true, 1},
+		{"unpaired transient gateway error", terminal, false, 0},
+		{"client cancellation", context.Canceled, false, 0},
+		{"client deadline", context.DeadlineExceeded, false, 0},
+		{"cancellation after error payload", context.Canceled, true, 0},
+		{"deadline after error payload", context.DeadlineExceeded, true, 0},
+		{"unclassified gateway error", &Error{HTTPStatus: http.StatusBadGateway}, false, 0},
+		{"transport teardown", &Error{Code: ErrorCodeTransientTransport}, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hook := &deliveryReconcileResultHook{results: make(chan Result, 2)}
@@ -45,11 +49,19 @@ func TestWrapStreamResultCanceledWithQueuedFailure(t *testing.T) {
 			// Reproduce a downstream cancel before the final error chunk is consumed.
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
+			// The executor tags the translated error payload, not the terminal
+			// error itself. A duplicate error must not count as another attempt.
+			var buffered []cliproxyexecutor.StreamChunk
+			if tc.paired {
+				buffered = []cliproxyexecutor.StreamChunk{{
+					Payload: []byte("event: error\ndata: {}\n\n"), PairedTerminalError: true,
+				}}
+			}
 			queue := make(chan cliproxyexecutor.StreamChunk, 2)
 			queue <- cliproxyexecutor.StreamChunk{Err: tc.err}
 			queue <- cliproxyexecutor.StreamChunk{Err: tc.err}
 			close(queue)
-			res := manager.wrapStreamResult(ctx, auth, auth.Provider, "model", "model", nil, nil, queue,
+			res := manager.wrapStreamResult(ctx, auth, auth.Provider, "model", "model", nil, buffered, queue,
 				OAuthModelAliasResult{}, false, cliproxyexecutor.Options{Stream: true}, 1)
 			for range res.Chunks {
 			}
@@ -67,6 +79,37 @@ func TestWrapStreamResultCanceledWithQueuedFailure(t *testing.T) {
 				t.Fatal("unexpected credential counters or cooldown after cancellation")
 			}
 		})
+	}
+}
+
+func TestWrapStreamResultCanceledBeforeBufferedErrorPair(t *testing.T) {
+	auth := &Auth{ID: "buffered-pair", Provider: "aistudio", Status: StatusActive}
+	hook := &deliveryReconcileResultHook{results: make(chan Result, 2)}
+	manager := NewManager(nil, nil, hook)
+	if _, err := manager.Register(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	terminal := &Error{HTTPStatus: http.StatusBadGateway, Code: ErrorCodeTransientTransport, Message: "upstream produced no output"}
+	buffered := []cliproxyexecutor.StreamChunk{
+		{Payload: []byte("data: {}\n\n")},
+		{Payload: []byte("event: error\ndata: {}\n\n"), PairedTerminalError: true},
+		{Err: terminal},
+	}
+	remaining := make(chan cliproxyexecutor.StreamChunk, 1)
+	remaining <- cliproxyexecutor.StreamChunk{Err: terminal}
+	close(remaining)
+	res := manager.wrapStreamResult(ctx, auth, auth.Provider, "model", "model", nil, buffered, remaining,
+		OAuthModelAliasResult{}, false, cliproxyexecutor.Options{Stream: true}, manager.nextExecutionSeq())
+	// Withhold the reader until the failure is recorded. The wrapper must
+	// inspect the buffered pair even when the first payload can't be sent.
+	assertIssue9403UncooledFailure(t, manager, auth.ID, "model", hook.results)
+	for range res.Chunks {
+		t.Fatal("forwarded a chunk after cancellation")
+	}
+	if len(hook.results) != 0 {
+		t.Fatal("duplicate terminal error was recorded twice")
 	}
 }
 

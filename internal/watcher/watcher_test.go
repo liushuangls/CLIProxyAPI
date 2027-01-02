@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -1753,22 +1754,22 @@ func TestScheduleConfigReloadDebounces(t *testing.T) {
 	}
 	w.SetConfig(&config.Config{AuthDir: authDir})
 
-	w.scheduleConfigReload()
-	w.scheduleConfigReload()
-
-	deadline := time.Now().Add(time.Second)
-	for {
-		w.clientsMutex.RLock()
-		hashSet := w.lastConfigHash != ""
-		w.clientsMutex.RUnlock()
-		if hashSet {
-			break
+	// Advance the debounce clock independently of the time spent loading YAML.
+	synctest.Test(t, func(t *testing.T) {
+		w.scheduleConfigReload()
+		<-time.After(configReloadDebounce / 2)
+		w.scheduleConfigReload()
+		<-time.After(configReloadDebounce - time.Nanosecond)
+		synctest.Wait()
+		if got := atomic.LoadInt32(&reloads); got != 0 {
+			t.Fatalf("reload fired before the reset deadline: %d", got)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for debounced config reload")
+		<-time.After(time.Nanosecond)
+		synctest.Wait()
+		if w.lastConfigHash == "" {
+			t.Fatal("debounced reload did not apply the config")
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	})
 	if got := atomic.LoadInt32(&reloads); got != 1 {
 		t.Fatalf("expected single debounced reload, got %d", got)
 	}

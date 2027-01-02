@@ -1862,7 +1862,10 @@ func TestApplyCodexWebsocketHeaders_EmptyAPIKey_OmitsAuthorizationAndOAuthHeader
 }
 
 func TestApplyModelHeaderOverridesFromModelConfig(t *testing.T) {
-	const wantUA = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
+	wantUA := registry.ModelOverrideHeaders("gpt-5.6-luna")["user-agent"]
+	if !strings.Contains(wantUA, "Mac OS") {
+		t.Fatalf("expected a Mac OS User-Agent override for gpt-5.6-luna, got %q", wantUA)
+	}
 	req, err := http.NewRequest(http.MethodPost, "https://example.com/responses", nil)
 	if err != nil {
 		t.Fatalf("NewRequest() error = %v", err)

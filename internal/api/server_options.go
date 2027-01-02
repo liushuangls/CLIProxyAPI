@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
@@ -16,21 +17,23 @@ import (
 )
 
 type serverOptionConfig struct {
-	pluginInterceptorHost handlers.PluginInterceptorHost
-	extraMiddleware       []gin.HandlerFunc
-	engineConfigurator    func(*gin.Engine)
-	routerConfigurator    func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
-	requestLoggerFactory  func(*config.Config, string) logging.RequestLogger
-	localPassword         string
-	keepAliveEnabled      bool
-	keepAliveTimeout      time.Duration
-	keepAliveOnTimeout    func()
-	postAuthHook          auth.PostAuthHook
-	postAuthPersistHook   auth.PostAuthHook
-	pluginHost            *pluginhost.Host
-	configReloadHook      func(context.Context, *config.Config)
-	exampleAPIKeySafeMode bool
-	usageHistory          *usagehistory.Store
+	pluginInterceptorHost          handlers.PluginInterceptorHost
+	extraMiddleware                []gin.HandlerFunc
+	engineConfigurator             func(*gin.Engine)
+	routerConfigurator             func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
+	requestLoggerFactory           func(*config.Config, string) logging.RequestLogger
+	localPassword                  string
+	keepAliveEnabled               bool
+	keepAliveTimeout               time.Duration
+	keepAliveOnTimeout             func()
+	postAuthHook                   auth.PostAuthHook
+	postAuthPersistHook            auth.PostAuthHook
+	pluginHost                     *pluginhost.Host
+	configReloadHook               func(context.Context, *config.Config)
+	pluginModelRefreshHook         managementHandlers.PluginModelRefreshFunc
+	enabledPluginsModelRefreshHook managementHandlers.EnabledPluginsModelRefreshFunc
+	exampleAPIKeySafeMode          bool
+	usageHistory                   *usagehistory.Store
 }
 
 // ServerOption customises HTTP server construction.
@@ -146,6 +149,20 @@ func WithPluginHost(host *pluginhost.Host) ServerOption {
 func WithConfigReloadHook(hook func(context.Context, *config.Config)) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.configReloadHook = hook
+	}
+}
+
+// WithPluginModelRefreshHook registers a callback used to refresh a single plugin's model registrations.
+func WithPluginModelRefreshHook(hook managementHandlers.PluginModelRefreshFunc) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.pluginModelRefreshHook = hook
+	}
+}
+
+// WithEnabledPluginsModelRefreshHook registers a callback used to refresh all enabled plugins' model registrations.
+func WithEnabledPluginsModelRefreshHook(hook managementHandlers.EnabledPluginsModelRefreshFunc) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.enabledPluginsModelRefreshHook = hook
 	}
 }
 

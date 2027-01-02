@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestCodexConfigurationUpdateCapability(t *testing.T) {
@@ -80,13 +81,17 @@ func TestGetStaticModelDefinitionsByChannelSupportsKimiAndKimiAI(t *testing.T) {
 }
 
 func TestModelOverrideHeadersFromEmbeddedModels(t *testing.T) {
-	const wantUA = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
-	got := ModelOverrideHeaders("gpt-5.6-luna")
-	if got == nil {
-		t.Fatal("ModelOverrideHeaders(gpt-5.6-luna) = nil, want headers")
+	// The catalog can update its client version independently of the registry.
+	raw := ojson.GetBytes(embeddedModelsJSON, `codex-free.#(id=="gpt-5.6-luna").config.override_header`)
+	var want map[string]string
+	if err := json.Unmarshal([]byte(raw.Raw), &want); err != nil {
+		t.Fatalf("decode embedded gpt-5.6-luna headers: %v", err)
 	}
-	if got["user-agent"] != wantUA {
-		t.Fatalf("user-agent = %q, want %q", got["user-agent"], wantUA)
+	if !strings.HasPrefix(want["user-agent"], "codex-tui/") || want["originator"] != "codex-tui" {
+		t.Fatalf("unexpected embedded Codex headers: %#v", want)
+	}
+	if got := ModelOverrideHeaders("gpt-5.6-luna"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ModelOverrideHeaders(gpt-5.6-luna) = %#v, want %#v", got, want)
 	}
 	if got := ModelOverrideHeaders("gpt-5.4"); got != nil {
 		t.Fatalf("ModelOverrideHeaders(gpt-5.4) = %#v, want nil", got)

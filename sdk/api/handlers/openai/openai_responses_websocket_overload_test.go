@@ -706,13 +706,12 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	hook := func() {
 		if pauseOnce.CompareAndSwap(false, true) {
 			close(ownerPaused)
-			<-releaseOwner
+			select {
+			case <-releaseOwner:
+			case <-t.Context().Done():
+			}
 		}
 	}
-	responsesWebsocketBeforeTerminalWriteHook.Store(&hook)
-	t.Cleanup(func() {
-		responsesWebsocketBeforeTerminalWriteHook.Store(nil)
-	})
 
 	streamErrCh := make(chan error, 1)
 	subscribedCh := make(chan string, 1)
@@ -763,7 +762,11 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
 	router := gin.New()
-	router.GET("/v1/responses", h.ResponsesWebsocket)
+	router.GET("/v1/responses", func(c *gin.Context) {
+		h.responsesWebsocket(c, responsesWebsocketCloseHooks{
+			beforeTerminalWrite: hook,
+		})
+	})
 	downstream := httptest.NewServer(router)
 	t.Cleanup(downstream.Close)
 	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"
@@ -1474,22 +1477,24 @@ func TestResponsesWebsocketPinnedContinuationMidStreamOverloadStreamFirstRaceRep
 
 	beforeReplayHook := func() {
 		close(replayPaused)
-		<-releaseReplay
+		select {
+		case <-releaseReplay:
+		case <-t.Context().Done():
+		}
 	}
 	afterDisconnectHook := func() {
 		close(disconnectDone)
 	}
-	responsesWebsocketBeforeReplayCloseHook.Store(&beforeReplayHook)
-	responsesWebsocketAfterDisconnectSubscriberHook.Store(&afterDisconnectHook)
-	t.Cleanup(func() {
-		responsesWebsocketBeforeReplayCloseHook.Store(nil)
-		responsesWebsocketAfterDisconnectSubscriberHook.Store(nil)
-	})
 
 	base := handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
 	router := gin.New()
-	router.GET("/v1/responses", h.ResponsesWebsocket)
+	router.GET("/v1/responses", func(c *gin.Context) {
+		h.responsesWebsocket(c, responsesWebsocketCloseHooks{
+			beforeReplayClose:         beforeReplayHook,
+			afterDisconnectSubscriber: afterDisconnectHook,
+		})
+	})
 	downstream := httptest.NewServer(router)
 	t.Cleanup(downstream.Close)
 	wsURL := "ws" + strings.TrimPrefix(downstream.URL, "http") + "/v1/responses"

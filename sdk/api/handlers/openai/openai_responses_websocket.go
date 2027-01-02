@@ -50,17 +50,13 @@ const (
 
 var responsesWebsocketCompressionEnabled atomic.Bool
 
-// responsesWebsocketBeforeTerminalWriteHook is an optional test-only hook invoked
-// after terminal close ownership is claimed and before writing terminal frames.
-var responsesWebsocketBeforeTerminalWriteHook atomic.Pointer[func()]
-
-// responsesWebsocketBeforeReplayCloseHook and
-// responsesWebsocketAfterDisconnectSubscriberHook are test-only hooks for
-// deterministically exercising disconnect-vs-replay close ordering.
-var (
-	responsesWebsocketBeforeReplayCloseHook         atomic.Pointer[func()]
-	responsesWebsocketAfterDisconnectSubscriberHook atomic.Pointer[func()]
-)
+// Keep test synchronization local to one socket. A hijacked connection can
+// finish its disconnect callback after its test server has closed.
+type responsesWebsocketCloseHooks struct {
+	beforeTerminalWrite       func()
+	beforeReplayClose         func()
+	afterDisconnectSubscriber func()
+}
 
 func init() {
 	responsesWebsocketCompressionEnabled.Store(true)
@@ -195,10 +191,11 @@ func (s *responsesWebsocketActiveTurnDisconnectState) reconcilePoolCooldownError
 }
 
 type responsesWebsocketWriter struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	closing atomic.Bool
-	pinging atomic.Bool
+	conn                *websocket.Conn
+	writeMu             sync.Mutex
+	closing             atomic.Bool
+	pinging             atomic.Bool
+	beforeTerminalWrite func()
 }
 
 func newResponsesWebsocketWriter(conn *websocket.Conn) *responsesWebsocketWriter {
@@ -403,8 +400,8 @@ func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte,
 	}
 	defer w.writeMu.Unlock()
 
-	if hook := responsesWebsocketBeforeTerminalWriteHook.Load(); hook != nil && *hook != nil {
-		(*hook)()
+	if w.beforeTerminalWrite != nil {
+		w.beforeTerminalWrite()
 	}
 	errWrite := w.conn.WriteMessage(websocket.TextMessage, payload)
 	if errWrite == nil && closeCode > 0 {
@@ -589,6 +586,10 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 // response events back as JSON websocket text messages. `response.interrupt`
 // is forwarded to the current Codex upstream socket without starting a new turn.
 func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+	h.responsesWebsocket(c, responsesWebsocketCloseHooks{})
+}
+
+func (h *OpenAIResponsesAPIHandler) responsesWebsocket(c *gin.Context, hooks responsesWebsocketCloseHooks) {
 	upgrader := responsesWebsocketUpgrader
 	upgrader.EnableCompression = responsesWebsocketCompressionEnabled.Load()
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
@@ -596,6 +597,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		return
 	}
 	writer := newResponsesWebsocketWriter(conn)
+	writer.beforeTerminalWrite = hooks.beforeTerminalWrite
 	passthroughSessionID := uuid.NewString()
 	// After the upgrade, error-only HTTP logs cannot consume deferred bodies.
 	// Apply the policy before routing so plugin callbacks inherit it as well.
@@ -722,11 +724,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						case <-stopCh:
 							return
 						case disconnectErr := <-disconnectCh:
-							defer func() {
-								if hook := responsesWebsocketAfterDisconnectSubscriberHook.Load(); hook != nil && *hook != nil {
-									(*hook)()
-								}
-							}()
+							if hooks.afterDisconnectSubscriber != nil {
+								defer hooks.afterDisconnectSubscriber()
+							}
 							if providerName == "codex" && codexDuplexStream.Load() {
 								// Only the selected credential's duplex stream owns closure:
 								// drain its acknowledgements and pending events in order.
@@ -1574,8 +1574,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if replayedPinnedAuthFailure {
 					replayErr := responsesWebsocketHTTPReplayRequiredError()
 					wsTerminateErr = replayErr
-					if hook := responsesWebsocketBeforeReplayCloseHook.Load(); hook != nil && *hook != nil {
-						(*hook)()
+					if hooks.beforeReplayClose != nil {
+						hooks.beforeReplayClose()
 					}
 					matched, errClose := writer.closeForUpstreamError(replayErr)
 					if !matched {
